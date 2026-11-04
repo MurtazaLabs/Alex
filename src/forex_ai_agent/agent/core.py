@@ -87,6 +87,42 @@ class AgentCore:
         self.tools = get_tool_registry(user_permission_level)
         self._audit_log: List[Dict[str, Any]] = []
 
+    async def _capability_context(self) -> str:
+        """Generated brief of what this agent can and cannot do right now."""
+        from forex_ai_agent.config import get_settings
+        from forex_ai_agent.core.capabilities import (
+            build_capability_manifest,
+            format_capability_brief,
+        )
+
+        instruments: List[Any] = []
+        app_settings = get_settings()
+        if self.pipeline is not None or not app_settings.is_test:
+            try:
+                from forex_ai_agent.data.database import get_session_factory
+                from forex_ai_agent.data.repositories import InstrumentRepository
+
+                async with get_session_factory()() as session:
+                    instruments = await InstrumentRepository(session).list_all()
+            except Exception:  # noqa: BLE001 - prompt context is best-effort
+                instruments = []
+
+        window = None
+        try:
+            from forex_ai_agent.execution.live.window import window_status
+
+            window = window_status()
+        except Exception:  # noqa: BLE001
+            window = None
+
+        manifest = build_capability_manifest(
+            int(self.tools.user_permission_level),
+            ceiling=int(app_settings.max_permission_level),
+            instruments=instruments,
+            window=window,
+        )
+        return format_capability_brief(manifest)
+
     # ------------------------------------------------------------------
     # Main turn loop
     # ------------------------------------------------------------------
@@ -106,6 +142,7 @@ class AgentCore:
         tool_docs = self.tools.get_schemas_for_prompt(min_level=self.tools.user_permission_level)
         system_prompt = AGENT_LOOP_SYSTEM.format(
             tool_docs=tool_docs,
+            capabilities=await self._capability_context(),
             max_steps=self.max_steps,
             question=user_message,
         )

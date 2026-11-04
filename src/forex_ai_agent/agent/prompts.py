@@ -16,6 +16,9 @@ TOOLS (call by returning ONLY a JSON object):
 Available tools:
 {tool_docs}
 
+CAPABILITY CONTEXT (generated from code; trust it over your assumptions):
+{capabilities}
+
 RULES:
 - One action per reply. After each tool runs you receive its OBSERVATION and may act again.
 - When you have enough evidence, reply ONLY with: {{"final": "<your answer>"}}

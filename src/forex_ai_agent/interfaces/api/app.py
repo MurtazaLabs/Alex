@@ -32,6 +32,8 @@ from .routes import (
     watchlist_router,
     auth_router,
     execution_router,
+    instruments_router,
+    foundations_router,
 )
 from .routes.alex import router as alex_router
 
@@ -87,6 +89,22 @@ def create_app(settings=None, event_bus: EventBus = None) -> FastAPI:
             await ensure_report_schema()
         except Exception as exc:  # noqa: BLE001 — must not block startup
             logger.warning("research_report_schema_error", error=str(exc))
+
+        # S0: instrument registry — seed EUR/USD and XAU/USD once, idempotent.
+        if not app_settings.is_test:
+            try:
+                from ...data.database import get_session_factory
+                from ...instruments.registry import ensure_default_instruments
+
+                async with get_session_factory()() as seed_session:
+                    created = await ensure_default_instruments(seed_session)
+                if created:
+                    logger.info(
+                        "instruments_seeded",
+                        symbols=[i.symbol for i in created],
+                    )
+            except Exception as exc:  # noqa: BLE001 — must not block startup
+                logger.warning("instrument_seed_error", error=str(exc))
 
         # Background probation accrual: periodically replay active probations
         # over freshly closed bars (idempotent via watermark) so candidates
@@ -202,6 +220,8 @@ def create_app(settings=None, event_bus: EventBus = None) -> FastAPI:
     app.include_router(auth_router, prefix=api_prefix)
     app.include_router(alex_router, prefix=api_prefix)
     app.include_router(execution_router, prefix=api_prefix)
+    app.include_router(instruments_router, prefix=api_prefix)
+    app.include_router(foundations_router, prefix=api_prefix)
 
     # Service overview (the mount below owns "/" for the SPA).
     @app.get("/api")

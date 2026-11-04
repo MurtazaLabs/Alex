@@ -29,14 +29,14 @@ htmlcov/
 Thumbs.db
 .DS_Store
 
-# Local data
+# Local data (root only — src/forex_ai_agent/data is source code)
 *.sqlite3
 *.db
 *.db-wal
 *.db-shm
 *.db-journal
-data/
-logs/
+/data/
+/logs/
 
 # Runtime strategy registry state (code ships; live state does not)
 strategies/versions/
