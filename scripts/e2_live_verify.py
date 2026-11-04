@@ -48,6 +48,12 @@ from typing import Dict
 
 sys.path.insert(0, "src")
 
+try:  # Windows consoles default to cp1252; scheduled runs pass UTF-8.
+    sys.stdout.reconfigure(encoding="utf-8", errors="replace")
+    sys.stderr.reconfigure(encoding="utf-8", errors="replace")
+except Exception:  # noqa: BLE001 - best effort only
+    pass
+
 import pandas as pd
 
 from forex_ai_agent.autonomy.validator import SpecSignalGenerator
@@ -69,7 +75,7 @@ from forex_ai_agent.brokers.shadow import (
     REJECT_VOLUME_MIN,
     REJECT_VOLUME_STEP,
 )
-from forex_ai_agent.core.permission_manager import PermissionLevel
+from forex_ai_agent.core.permission_manager import PermissionLevel, PermissionManager
 from forex_ai_agent.data.providers.factory import get_feed_chain
 from forex_ai_agent.execution.governor import ExecutionGovernor, GovernorLimits
 from forex_ai_agent.execution.journal import IntentJournal
@@ -170,7 +176,12 @@ async def main() -> int:
     if settings.mt5_path:
         ctor_kwargs["path"] = settings.mt5_path
 
-    adapter = MT5Adapter.for_shadow(**ctor_kwargs)  # shadow forced ON
+    # The live .env may sit at level 4 for authorized drills; this script is a
+    # read-only proof, so pin its adapter to OBSERVE explicitly.
+    adapter = MT5Adapter.for_shadow(
+        permission=PermissionManager(current_level=PermissionLevel.OBSERVE),
+        **ctor_kwargs,
+    )
     try:
         adapter.connect()
     except Exception as exc:  # noqa: BLE001 — no terminal is a FAIL, not a crash
