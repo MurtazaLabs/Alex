@@ -50,6 +50,21 @@ _governor = ExecutionGovernor(GovernorLimits(
 _intent_log: list = []  # recent intents (E4 persists to DB)
 
 
+def governor_snapshot() -> dict:
+    """Read-only governor state for other read-only surfaces (Monitor/S4).
+
+    The governor is process-global by design; nothing here can arm, trip or
+    clear it.  Mutations remain the human-only POST routes below.
+    """
+    state = _governor.state
+    return {
+        "state": state.state,
+        "tripped": bool(state.tripped),
+        "trip_reason": _governor.trip_reason or "",
+        "pending_intents": int(state.pending_intents),
+    }
+
+
 # ---------------------------------------------------------------------------
 # Request / response schemas
 # ---------------------------------------------------------------------------

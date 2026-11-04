@@ -212,6 +212,50 @@
     }
   }
 
+  async function loadHealth() {
+    const box = el('res-health');
+    if (!box) return;
+    try {
+      const cards = await API.get('/alex/strategies/health');
+      box.innerHTML = (Array.isArray(cards) && cards.length)
+        ? cards.map((h) => `
+          <div class="flex-between" style="padding:7px 0;border-bottom:1px dashed var(--border-subtle);gap:10px">
+            <div style="min-width:0">
+              <div><strong>${esc(h.strategy_name || h.strategy_id)}</strong>
+                <span class="badge ${h.badge === 'CANDIDATE' ? 'badge-success' : h.badge === 'RETIRE?' ? 'badge-danger' : 'badge-muted'}">${esc(h.badge || '—')}</span>
+                ${h.auto_downgraded ? '<span class="badge badge-warning">auto-downgraded</span>' : ''}</div>
+              <div class="hint">${esc(h.recommendation || 'No recommendation recorded.')}</div>
+            </div>
+            <div class="text-muted nowrap" style="font-size:var(--fs-xs)">${esc(h.pair || '')} ${esc(h.timeframe || '')}</div>
+          </div>`).join('')
+        : '<div class="empty-state"><span class="big">🩺</span>No saved strategies yet. Passing research proposals appear here.</div>';
+    } catch (err) {
+      box.innerHTML = `<div class="empty-state">⚠️ ${esc(err.message)}</div>`;
+    }
+  }
+
+  async function loadExperiments() {
+    const box = el('res-experiments');
+    if (!box) return;
+    try {
+      const data = await API.get('/alex/agent/experiments?limit=10');
+      const rows = data.experiments || [];
+      box.innerHTML = rows.length
+        ? `<div class="table-wrap"><table class="table">
+            <thead><tr><th>Experiment</th><th>Strategy</th><th>Verdict</th><th>Recommendation</th><th>When</th></tr></thead>
+            <tbody>${rows.map((e) => `<tr>
+              <td class="mono">${esc(String(e.id).slice(0, 8))}</td>
+              <td>${esc(e.strategy_id || '—')}</td>
+              <td>${verdictBadge(e.verdict)}</td>
+              <td class="text-secondary">${esc((e.recommendation || '').slice(0, 110))}</td>
+              <td class="text-muted nowrap">${fmtWhen(e.created_at)}</td>
+            </tr>`).join('')}</tbody></table></div>`
+        : '<div class="empty-state"><span class="big">🧪</span>No experiments yet. Ask Alex in Chat to run a backtest or create an experiment.</div>';
+    } catch (err) {
+      box.innerHTML = `<div class="empty-state">⚠️ ${esc(err.message)}</div>`;
+    }
+  }
+
   async function loadHistory() {
     const box = el('res-history');
     try {
@@ -276,6 +320,18 @@
         </div>
         <div id="res-reports"><div class="skeleton" style="width:65%"></div><div class="skeleton" style="width:45%"></div></div>
       </div>
+      <div class="card-grid grid-2 mt-4">
+        <div class="card">
+          <div class="flex-between"><div class="card-title" style="margin:0">Strategy Health</div><span class="badge badge-muted">read-only</span></div>
+          <div class="hint mb-2">Deterministic lights from stored evidence; approval remains a separate human action.</div>
+          <div id="res-health"><div class="skeleton" style="width:75%"></div><div class="skeleton" style="width:55%"></div></div>
+        </div>
+        <div class="card">
+          <div class="flex-between"><div class="card-title" style="margin:0">Experiments &amp; Comparisons</div><span class="badge badge-muted">read-only</span></div>
+          <div class="hint mb-2">Baseline-vs-variant records. Use Chat to request a new comparison; this page never mutates a strategy.</div>
+          <div id="res-experiments"><div class="skeleton" style="width:75%"></div><div class="skeleton" style="width:55%"></div></div>
+        </div>
+      </div>
       <div class="card mt-4">
         <div class="card-title">Research History</div>
         <div id="res-history"><div class="skeleton" style="width:65%"></div><div class="skeleton" style="width:45%"></div></div>
@@ -291,6 +347,8 @@
     el('plan-topic').addEventListener('keydown', (e) => { if (e.key === 'Enter') createPlan(); });
     await loadPlans();
     await loadDirector();
+    await loadHealth();
+    await loadExperiments();
     await loadHistory();
     await loadReports();
   }

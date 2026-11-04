@@ -162,8 +162,9 @@ XAU_USD = InstrumentSeed(
     base_currency="XAU",
     quote_currency="USD",
     contract_size=Decimal("100"),
-    digits=2,
-    point=Decimal("0.01"),
+    # Live broker read 2026-11-04: XAUUSDm digits=3, point=0.001.
+    digits=3,
+    point=Decimal("0.001"),
     volume_min=Decimal("0.01"),
     volume_step=Decimal("0.01"),
     volume_max=Decimal("200"),
@@ -181,10 +182,11 @@ XAU_USD = InstrumentSeed(
     enabled_paper=True,
     enabled_demo=True,
     enabled_live=False,
-    spec_version=1,
+    spec_version=2,
     notes=(
         "Gold is paper/demo only until backtest → walk-forward → paper → "
-        "shadow parity → demo drill → human sign-off."
+        "shadow parity → demo drill → human sign-off. Spec v2 corrects "
+        "digits/point to the broker's own values (3 / 0.001)."
     ),
 )
 

@@ -41,7 +41,12 @@ import pandas as pd
 from .caps import DEFAULT_LIVE_CAPS, LiveCaps
 from .risk_state import BaselineSnapshot, RiskBaselineStore
 from .signoff import SCOPE_WINDOW, SignoffStore
-from .tracker import PositionTracker, stop_risk_usd, sync_account_into
+from .tracker import (
+    PositionTracker,
+    cluster_risk_usd,
+    stop_risk_usd,
+    sync_account_into,
+)
 from .transmitter import TRANSMIT_CRITICAL, LiveTransmitter
 from .window import (
     DEFAULT_DRILL_DIR,
@@ -56,6 +61,7 @@ from ...backtest.engine import BarData
 from ...strategy.spec import parse_spec
 from ...strategy.versioning import spec_hash
 from ...autonomy.validator import SpecSignalGenerator
+from ...instruments.spec import instrument_spec_for
 from ...utils.math_helpers import pip_size_for_symbol, pip_value_per_lot
 
 __all__ = [
@@ -178,6 +184,11 @@ def intent_from_record(record: Dict[str, Any]) -> OrderIntent:
         comment=str(record.get("comment", "")),
         status=str(record.get("status", INTENT_VALID)),
         refusal_reason=str(record.get("refusal_reason", "")),
+        sl_distance_price=float(record.get("sl_distance_price", 0.0)),
+        planned_risk_usd=float(record.get("planned_risk_usd", 0.0)),
+        cluster=str(record.get("cluster", "")),
+        instrument_spec_version=int(record.get("instrument_spec_version", 0)),
+        risk_inputs=dict(record.get("risk_inputs") or {}),
     )
 
 
@@ -349,10 +360,55 @@ class LiveWindowRunner:
                 volume = float(record["volume"])
             except (KeyError, TypeError, ValueError):
                 return None
+            spec = instrument_spec_for(symbol)
+            if spec is not None:
+                total += spec.risk_usd(volume, entry, sl)
+                continue
             pip_size = pip_size_for_symbol(symbol)
             pips = abs(entry - sl) / pip_size
             total += pips * pip_value_per_lot(symbol) * abs(volume)
         return round(total, 4)
+
+    def _pending_cluster_risk_usd(
+        self, now: datetime
+    ) -> Optional[Dict[str, float]]:
+        """Stop risk of recorded-but-unsent VALID intents, by cluster."""
+        done = {t.get("intent_key") for t in _read_jsonl(self.transmissions_path)}
+        totals: Dict[str, float] = {}
+        for record in _read_jsonl(self.intents_path):
+            if record.get("status") != INTENT_VALID:
+                continue
+            key = str(record.get("key", ""))
+            if not key or key in done or not order_key_ok(record, now):
+                continue
+            symbol = str(record.get("symbol", ""))
+            spec = instrument_spec_for(symbol)
+            if spec is None:
+                return None
+            try:
+                entry = float(record["entry"])
+                sl = float(record["sl"])
+                volume = float(record["volume"])
+            except (KeyError, TypeError, ValueError):
+                return None
+            cluster = str(spec.cluster or "unclustered")
+            totals[cluster] = totals.get(cluster, 0.0) + spec.risk_usd(
+                volume, entry, sl
+            )
+        return {key: round(value, 4) for key, value in totals.items()}
+
+    def _cluster_risk(
+        self, positions: List[Any], now: datetime
+    ) -> Optional[Dict[str, float]]:
+        """Verified open + pending stop risk per correlation cluster."""
+        open_clusters = cluster_risk_usd(positions, symbol=self.pair)
+        pending_clusters = self._pending_cluster_risk_usd(now)
+        if open_clusters is None or pending_clusters is None:
+            return None
+        merged = dict(open_clusters)
+        for cluster, value in pending_clusters.items():
+            merged[cluster] = merged.get(cluster, 0.0) + value
+        return {key: round(value, 4) for key, value in merged.items()}
 
     def _aggregate_stop_risk(
         self, positions: List[Any], now: datetime,
@@ -583,6 +639,7 @@ class LiveWindowRunner:
             }
 
         aggregate_risk = self._aggregate_stop_risk(positions, check_time)
+        cluster_risk = self._cluster_risk(positions, check_time)
         feed_state = sync_account_into(
             self.tracker, account,
             policy=self.policy, governor=self.governor,
@@ -591,6 +648,7 @@ class LiveWindowRunner:
             week_start_equity=snapshot.week_start_equity,
             equity_hwm=snapshot.equity_hwm,
             open_stop_risk_usd=aggregate_risk,
+            open_cluster_risk_usd=cluster_risk,
             now=check_time,
         )
 
@@ -633,6 +691,7 @@ class LiveWindowRunner:
                 "week_start_equity": snapshot.week_start_equity,
                 "equity_hwm": snapshot.equity_hwm,
                 "open_stop_risk_usd": aggregate_risk,
+                "open_cluster_risk_usd": cluster_risk,
             },
             **dispatched,
         }

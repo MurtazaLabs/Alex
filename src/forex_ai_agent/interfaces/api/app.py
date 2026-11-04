@@ -157,6 +157,40 @@ def create_app(settings=None, event_bus: EventBus = None) -> FastAPI:
                 except Exception as exc:  # noqa: BLE001 — the loop must survive
                     logger.warning("probation_monitor_loop_error", error=str(exc))
 
+        # S4: optional autonomy-director tick.  Disabled by default; when
+        # enabled it runs at the environment ceiling, and the scheduler still
+        # honors the kill switch and every action's permission floor.
+        async def _director_loop(interval_s: float) -> None:
+            while True:
+                await asyncio.sleep(interval_s)
+                try:
+                    from ...autonomy.director_schedule import DirectorScheduler
+                    from .routes.execution import governor_snapshot
+
+                    scheduler = DirectorScheduler(
+                        permission_level=int(app_settings.max_permission_level),
+                        governor=governor_snapshot(),
+                    )
+                    result = await scheduler.tick(execute=True)
+                    done = [
+                        d for d in result.get("decisions", [])
+                        if d.get("status") == "DONE"
+                    ]
+                    logger.info(
+                        "director_tick",
+                        actions=len(done),
+                        triggers=[d.get("key") for d in done],
+                    )
+                except asyncio.CancelledError:
+                    raise
+                except Exception as exc:  # noqa: BLE001 — the loop must survive
+                    logger.warning("director_loop_error", error=str(exc))
+
+        if not app_settings.is_test and app_settings.director_enabled:
+            _app.state.director_task = asyncio.create_task(
+                _director_loop(float(app_settings.director_tick_seconds))
+            )
+
         if not app_settings.is_test:
             _app.state.probation_task = asyncio.create_task(_probation_loop())
             try:
@@ -192,6 +226,9 @@ def create_app(settings=None, event_bus: EventBus = None) -> FastAPI:
         monitor_task = getattr(_app.state, "monitor_task", None)
         if monitor_task is not None:
             monitor_task.cancel()
+        director_task = getattr(_app.state, "director_task", None)
+        if director_task is not None:
+            director_task.cancel()
         accrual = getattr(_app.state, "accrual", None)
         if accrual is not None:
             await accrual.stop()

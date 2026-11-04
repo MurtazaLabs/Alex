@@ -4,6 +4,7 @@
 * ``POST /alex/permissions``  human-only change (level 4 needs password + reason)
 * ``GET  /alex/capabilities`` machine-generated self-awareness manifest
 * ``GET  /alex/activity``     reason-carrying activity feed
+* ``GET  /alex/policy``       active capital policy + seeded snapshot
 """
 
 from __future__ import annotations
@@ -13,6 +14,7 @@ from typing import Any, Dict, Optional
 
 from fastapi import APIRouter, Depends, HTTPException, Query, Request
 from pydantic import BaseModel, Field, SecretStr
+from sqlalchemy import select
 from sqlalchemy.ext.asyncio import AsyncSession
 
 from forex_ai_agent.auth import get_current_user
@@ -27,8 +29,9 @@ from forex_ai_agent.core.permission_service import (
     change_permission,
     lockout_remaining,
 )
+from forex_ai_agent.execution.capital_policy import CAPITAL_POLICY
 from forex_ai_agent.data.database import get_session
-from forex_ai_agent.data.models import User
+from forex_ai_agent.data.models import CapitalPolicyVersion, User
 from forex_ai_agent.data.repositories import (
     ActivityEventRepository,
     InstrumentRepository,
@@ -169,6 +172,52 @@ async def get_capabilities(
         instruments=instruments,
         window=window,
     )
+
+
+@router.get("/policy")
+async def get_capital_policy(
+    session: AsyncSession = Depends(get_session),
+    current_user: User = Depends(get_current_user),
+) -> Dict[str, Any]:
+    """The active capital policy: tier table, drawdown modifier and gates.
+
+    Code is the enforced source of truth.  The seeded ``capital_policy``
+    row is the versioned audit snapshot; if it drifts from code the
+    response says so explicitly.  Read-only -- no mutation path exists.
+    """
+    code = CAPITAL_POLICY.to_dict()
+    row = (
+        await session.execute(
+            select(CapitalPolicyVersion)
+            .where(CapitalPolicyVersion.is_active.is_(True))
+            .order_by(CapitalPolicyVersion.created_at.desc())
+            .limit(1)
+        )
+    ).scalar_one_or_none()
+    stored = row.to_dict() if row is not None else None
+    in_sync = bool(
+        row is not None
+        and row.version == CAPITAL_POLICY.version
+        and (row.config or {}) == code
+    )
+    if row is None:
+        warning = (
+            "no seeded capital_policy row; the code policy is enforced"
+        )
+    elif not in_sync:
+        warning = (
+            "stored snapshot differs from the enforced code policy; "
+            "code wins"
+        )
+    else:
+        warning = None
+    return {
+        "policy": code,
+        "stored": stored,
+        "in_sync": in_sync,
+        "source": "code (enforced) + capital_policy (audit snapshot)",
+        "warning": warning,
+    }
 
 
 @router.get("/activity")

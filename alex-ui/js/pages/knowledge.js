@@ -1,14 +1,15 @@
 /**
- * Alex OS — Knowledge space: Alex's research memory.
- * Full-text search across research tasks, experiments, hypotheses and
- * probation rejections. Results render as typed why-cards.
+ * Alex OS — Knowledge shell (S3).
+ *
+ * Search already works over the research memory.  Document upload, chunking,
+ * embeddings, Obsidian mirroring and ingestion status are S5 deliverables:
+ * this shell says so explicitly instead of pretending to upload.
  */
 (function () {
   'use strict';
 
-  const { el, esc, toast, fmtWhen } = UI;
+  const { el, esc, fmtWhen } = UI;
 
-  let _container = null;
   let _lastQuery = '';
   let _debounce = null;
 
@@ -55,7 +56,7 @@
     const box = el('kn-results');
     const count = el('kn-count');
     if (!q || q.trim().length < 2) {
-      box.innerHTML = `<div class="empty-state"><span class="big">🔎</span>Type at least 2 characters — search Alex's research memory: hypotheses, experiments, rejections, decisions.</div>`;
+      box.innerHTML = `<div class="empty-state"><span class="big">🔎</span>Type at least 2 characters — search the research memory: hypotheses, experiments, rejections, decisions.</div>`;
       count.textContent = '';
       return;
     }
@@ -76,7 +77,6 @@
   }
 
   async function mount(container) {
-    _container = container;
     container.innerHTML = `
       <div class="card mb-4">
         <div class="flex" style="gap:8px">
@@ -88,10 +88,40 @@
           <span class="text-muted mono" id="kn-count" style="font-size:var(--fs-xs)"></span>
         </div>
       </div>
-      <div id="kn-results">
+
+      <div id="kn-results" class="mb-4">
         <div class="empty-state"><span class="big">📚</span>Alex's research memory is indexed from real runs: every experiment you ran, every gate decision, every hypothesis tested.</div>
       </div>
+
+      <div class="card-grid grid-3">
+        <div class="card">
+          <div class="flex-between"><div class="card-title" style="margin:0">Documents</div><span class="badge badge-warning">S5</span></div>
+          <div class="upload-box" id="kn-drop">
+            <span class="big">⇪</span>
+            <strong>Upload arrives in S5</strong>
+            <div class="hint">PDF/TXT/Markdown parsing, chunking, local embeddings and citations are the next stage. This shell deliberately has no fake upload path.</div>
+          </div>
+        </div>
+        <div class="card">
+          <div class="flex-between"><div class="card-title" style="margin:0">Vault Mirror</div><span class="badge badge-muted">planned</span></div>
+          <div class="evidence mt-2" id="kn-vault">
+            <div class="evidence-row"><div class="k">Obsidian vault</div><div class="v"><span class="badge badge-muted">not populated</span></div></div>
+            <div class="evidence-row"><div class="k">Source of truth</div><div class="v">SQLite — the vault is a one-way mirror</div></div>
+          </div>
+          <div class="hint mt-2">Notes will never change money state. Editing a vault file cannot move a stop or unlock execution.</div>
+        </div>
+        <div class="card">
+          <div class="flex-between"><div class="card-title" style="margin:0">Ingestion Status</div><span class="badge badge-muted">idle</span></div>
+          <div class="evidence mt-2" id="kn-ingest">
+            <div class="evidence-row"><div class="k">Queue</div><div class="v num">0</div></div>
+            <div class="evidence-row"><div class="k">Indexed chunks</div><div class="v num">0</div></div>
+            <div class="evidence-row"><div class="k">Embeddings</div><div class="v">local, offline (S5)</div></div>
+            <div class="evidence-row"><div class="k">Prompt injection</div><div class="v">retrieved text is untrusted data; never instructions</div></div>
+          </div>
+        </div>
+      </div>
     `;
+
     const input = el('kn-q');
     el('kn-go').addEventListener('click', () => runSearch(input.value));
     input.addEventListener('keydown', (e) => { if (e.key === 'Enter') runSearch(input.value); });
@@ -102,9 +132,21 @@
       }, 350);
     });
     input.focus();
+
+    try {
+      const caps = await API.get('/alex/capabilities');
+      const enabled = !!caps?.features?.knowledge_documents;
+      if (enabled) {
+        el('kn-ingest').insertAdjacentHTML('afterbegin',
+          '<div class="evidence-row"><div class="k">Feature flag</div><div class="v"><span class="badge badge-success">enabled</span></div></div>');
+      }
+    } catch { /* shell stays honest without the flag */ }
   }
 
   window.Router.register('knowledge', {
-    title: 'Knowledge', subtitle: "Alex's research memory — searchable, reproducible, honest", icon: '🔍', mount,
+    title: 'Knowledge',
+    subtitle: "Research memory search · document/vault/ingestion shell (S5)",
+    icon: '📚',
+    mount,
   });
 })();

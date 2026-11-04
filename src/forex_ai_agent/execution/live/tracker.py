@@ -25,6 +25,12 @@ from dataclasses import dataclass, field
 from datetime import datetime
 from typing import Any, Dict, Iterable, List, Optional, Sequence, Union
 
+from ...instruments.spec import (
+    DEFAULT_INSTRUMENT_SPECS,
+    InstrumentSpec,
+    instrument_spec_for,
+    specs_from_models,
+)
 from ...utils.math_helpers import pip_size_for_symbol, pip_value_per_lot
 
 __all__ = [
@@ -33,6 +39,7 @@ __all__ = [
     "PositionTracker",
     "sync_account_into",
     "stop_risk_usd",
+    "cluster_risk_usd",
 ]
 
 PositionLike = Any  # PositionSnapshot or dict-shaped equivalent
@@ -236,20 +243,35 @@ class PositionTracker:
         )
 
 
+def _resolve_specs(instruments: Any = None) -> Dict[str, InstrumentSpec]:
+    if instruments is None:
+        return dict(DEFAULT_INSTRUMENT_SPECS)
+    if isinstance(instruments, dict):
+        return dict(instruments)
+    return specs_from_models(instruments)
+
+
 def stop_risk_usd(
     positions: Iterable[PositionLike],
     *,
     symbol: str = "",
     contract_size: float = 100_000.0,
+    instruments: Any = None,
 ) -> Optional[float]:
     """Total stop-loss risk across open positions, in account currency.
 
-    risk per position = |price_open - sl| (pips) * pip_value_per_lot * volume
+    Instrument-aware: gold sizes off its 100-ounce contract instead of the
+    FX 100,000 default.  ``instruments`` accepts a symbol->spec mapping, a
+    collection of ``Instrument`` rows/seeds, or ``None`` for the built-ins.
+
+    risk per position = |price_open - sl| * contract_size * volume
+    (times quote-to-account for non-USD quotes, 1.0 today).
 
     Returns None (FAIL CLOSED) when any position has no stop loss or no
     usable entry price/symbol -- the mandate then refuses new trades
     because the aggregate open risk cannot be verified.
     """
+    specs = _resolve_specs(instruments)
     total = 0.0
     for row in positions:
         sl = _attr(row, "sl")
@@ -266,10 +288,53 @@ def stop_risk_usd(
             return None
         if sl_value <= 0 or entry_value <= 0:
             return None
+        spec = instrument_spec_for(pair, specs)
+        if spec is not None:
+            total += spec.risk_usd(volume, entry_value, sl_value)
+            continue
         pip_size = pip_size_for_symbol(pair)
         pips = abs(entry_value - sl_value) / pip_size
         total += pips * pip_value_per_lot(pair, contract_size) * abs(volume)
     return round(total, 4)
+
+
+def cluster_risk_usd(
+    positions: Iterable[PositionLike],
+    *,
+    symbol: str = "",
+    instruments: Any = None,
+) -> Optional[Dict[str, float]]:
+    """Verified open stop risk per correlation cluster (e.g. ``{"USD": 12.0}``).
+
+    Returns ``None`` (FAIL CLOSED) when a position cannot be mapped to an
+    instrument spec, because an unknown instrument could belong to the
+    cluster being capped.
+    """
+    specs = _resolve_specs(instruments)
+    totals: Dict[str, float] = {}
+    for row in positions:
+        sl = _attr(row, "sl")
+        entry_price = _attr(row, "price_open")
+        volume = float(_attr(row, "volume", 0.0) or 0.0)
+        row_symbol = str(_attr(row, "symbol", "") or "")
+        pair = row_symbol if "/" in row_symbol else symbol
+        if "/" not in pair:
+            return None
+        try:
+            sl_value = float(sl)
+            entry_value = float(entry_price)
+        except (TypeError, ValueError):
+            return None
+        if sl_value <= 0 or entry_value <= 0:
+            return None
+        spec = instrument_spec_for(pair, specs)
+        if spec is None:
+            return None
+        cluster = str(spec.cluster or "unclustered")
+        totals[cluster] = totals.get(cluster, 0.0) + spec.risk_usd(
+            volume, entry_value, sl_value
+        )
+    return {key: round(value, 4) for key, value in totals.items()}
 
 
 def sync_account_into(
@@ -285,6 +350,7 @@ def sync_account_into(
     week_start_equity: Optional[float] = None,
     equity_hwm: Optional[float] = None,
     open_stop_risk_usd: Optional[float] = None,
+    open_cluster_risk_usd: Optional[Dict[str, float]] = None,
     now: Optional[datetime] = None,
 ) -> EquitySync:
     """Push one account sync into the policy and the governor.
@@ -312,6 +378,7 @@ def sync_account_into(
             week_start_equity=week_start_equity,
             equity_hwm=equity_hwm,
             open_stop_risk_usd=open_stop_risk_usd,
+            open_cluster_risk_usd=open_cluster_risk_usd,
             now=feed.synced_at,
         )
 

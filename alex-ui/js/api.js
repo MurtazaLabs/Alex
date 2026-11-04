@@ -89,6 +89,7 @@
     ApiError,
     get: (p) => request('GET', p),
     post: (p, b) => request('POST', p, b === undefined ? {} : b),
+    patch: (p, b) => request('PATCH', p, b === undefined ? {} : b),
     delete: (p) => request('DELETE', p),
 
     async login(username, password) {

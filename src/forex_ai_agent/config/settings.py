@@ -66,6 +66,11 @@ class Settings(BaseSettings):
     # Permission levels (0=research only ... 4=live trading)
     max_permission_level: int = Field(default=0, ge=0, le=4)
 
+    # S4 autonomy director: off by default. When enabled it runs at the
+    # environment permission ceiling and never bypasses the kill switch.
+    director_enabled: bool = Field(default=False)
+    director_tick_seconds: int = Field(default=900, ge=60)
+
     # News filtering
     news_filter_enabled: bool = Field(default=True)
 
