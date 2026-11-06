@@ -260,13 +260,66 @@ class ExecutionPolicy:
             return spec
         return None
 
-    def _effective_risk_pct(self, spec: Optional[InstrumentSpec]) -> float:
-        if spec is None:
-            return float(self.caps.max_risk_per_trade_pct)
-        return min(
-            float(self.caps.max_risk_per_trade_pct),
-            float(spec.risk_cap_pct),
+    def _capital_decision(
+        self, *, equity: Optional[float] = None
+    ) -> Optional[Any]:
+        """Account-level capital policy decision for the current state.
+
+        Returns ``None`` before the caller has fed any equity (legacy
+        construction path); once equity is known the S2 tier table and the
+        drawdown modifier become binding, never looser than the hard caps.
+        """
+        from .capital_policy import CAPITAL_POLICY
+
+        current = float(
+            self._current_equity if equity is None else float(equity)
         )
+        if current <= 0:
+            return None
+        day_start = self._day_start_equity or current
+        week_start = self._week_start_equity or current
+        hwm = self._equity_hwm or current
+        daily_loss_pct = (
+            max(0.0, (day_start - current) / day_start * 100.0)
+            if day_start > 0
+            else 0.0
+        )
+        weekly_loss_pct = (
+            max(0.0, (week_start - current) / week_start * 100.0)
+            if week_start > 0
+            else 0.0
+        )
+        open_risk: Optional[float]
+        if self._open_positions > 0:
+            open_risk = self._open_stop_risk_usd
+        else:
+            open_risk = 0.0
+        return CAPITAL_POLICY.decide(
+            current,
+            equity_hwm=hwm,
+            daily_loss_pct=daily_loss_pct,
+            weekly_loss_pct=weekly_loss_pct,
+            open_positions=self._open_positions,
+            open_stop_risk_usd=open_risk,
+        )
+
+    def _effective_risk_pct(
+        self, spec: Optional[InstrumentSpec], *, equity: Optional[float] = None
+    ) -> float:
+        pct = float(self.caps.max_risk_per_trade_pct)
+        if spec is not None:
+            pct = min(pct, float(spec.risk_cap_pct))
+        decision = self._capital_decision(equity=equity)
+        if decision is not None:
+            if decision.halted or decision.risk_pct <= 0.0:
+                return 0.0
+            pct = min(pct, float(decision.risk_pct))
+        return pct
+
+    def capital_snapshot(self) -> Optional[Dict[str, Any]]:
+        """JSON-safe account decision for read-only surfaces (Monitor/Risk)."""
+        decision = self._capital_decision()
+        return None if decision is None else decision.to_dict()
 
     def _clamp_volume(
         self, spec: InstrumentSpec, volume: float
@@ -388,7 +441,7 @@ class ExecutionPolicy:
             )
 
         # --- Deterministic sizing (instrument-aware when a spec exists) ---
-        effective_pct = self._effective_risk_pct(spec)
+        effective_pct = self._effective_risk_pct(spec, equity=equity)
         risk_usd = equity * (effective_pct / 100.0)
         if spec is not None:
             sl_units = spec.stop_distance_units(entry, stop_loss)
@@ -524,7 +577,8 @@ class ExecutionPolicy:
             return INTENT_REFUSED_UNVERIFIED_RISK
         open_risk = self._open_stop_risk_usd or 0.0
         projected_risk = (
-            open_risk + equity * (self._effective_risk_pct(spec) / 100.0)
+            open_risk
+            + equity * (self._effective_risk_pct(spec, equity=equity) / 100.0)
         )
         if equity > 0 and projected_risk > (
             equity * (self.caps.max_aggregate_stop_risk_pct / 100.0)
@@ -560,7 +614,7 @@ class ExecutionPolicy:
         # If even min_lot would risk more than the budget, refuse --
         # never clamp the size up (a min-lot trade that violates the
         # budget is not taken).
-        effective_pct = self._effective_risk_pct(spec)
+        effective_pct = self._effective_risk_pct(spec, equity=equity)
         if spec is not None:
             raw_volume = spec.raw_lots(
                 equity=equity,

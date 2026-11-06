@@ -603,15 +603,20 @@ async def director_schedule(
 ) -> dict:
     """Read-only S4 schedule picture: every trigger, its reason and next due."""
     from forex_ai_agent.autonomy.director_schedule import DirectorScheduler
+    from forex_ai_agent.autonomy.paper_bridge import PaperTradingBridge
     from forex_ai_agent.interfaces.api.routes.execution import governor_snapshot
 
     effective = min(
         int(current_user.permission_level),
         int(get_settings().max_permission_level),
     )
+    # Wiring the bridge does not touch the feed; snapshot() is still read-only.
+    bridge = PaperTradingBridge()
     scheduler = DirectorScheduler(
         permission_level=effective,
         governor=governor_snapshot(),
+        signal_provider=bridge,
+        paper_executor=bridge.execute,
     )
     return await scheduler.snapshot()
 
@@ -628,6 +633,7 @@ async def director_tick(
     enforced inside the scheduler, not here or in the UI.
     """
     from forex_ai_agent.autonomy.director_schedule import DirectorScheduler
+    from forex_ai_agent.autonomy.paper_bridge import PaperTradingBridge
     from forex_ai_agent.interfaces.api.routes.execution import governor_snapshot
 
     payload = body or DirectorTickRequest()
@@ -640,9 +646,12 @@ async def director_tick(
             status_code=403,
             detail="executing director actions requires ASSIST permission (level 1+)",
         )
+    bridge = PaperTradingBridge()
     scheduler = DirectorScheduler(
         permission_level=effective,
         governor=governor_snapshot(),
+        signal_provider=bridge,
+        paper_executor=bridge.execute,
     )
     return await scheduler.tick(execute=bool(payload.execute))
 

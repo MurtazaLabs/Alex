@@ -12,37 +12,41 @@ from datetime import datetime, timedelta
 import pytest
 from sqlalchemy import select
 
-from forex_ai_agent.agent import director as _director_models  # register queue tables
+from forex_ai_agent.agent import director as _director_models  # noqa: F401 — registers queue tables
 from forex_ai_agent.autonomy.director_schedule import (
-    DUE,
     DONE,
+    DUE,
     SKIPPED,
+    TRIGGERS,
     UNAVAILABLE,
     WAITING,
     DirectorContext,
     DirectorScheduler,
-    TRIGGERS,
+    acquire_director_lock,
     evaluate,
+    release_director_lock,
+    resolve_permission_level,
 )
 from forex_ai_agent.data.models.governance import ActivityEvent
+from forex_ai_agent.data.models.user import User
 
 NOW = datetime(2026, 11, 4, 10, 0, 0)  # Wednesday, inside London/NY union
 
 
 def _context(**over) -> DirectorContext:
-    defaults = dict(
-        now=NOW,
-        permission_level=4,
-        governor_state="ARMED",
-        tripped=False,
-        session_open=True,
-        session_name="LONDON+NEW_YORK",
-        queue_pending=0,
-        paper_trades_since_experiment=0,
-        eligible_strategies=0,
-        paper_pairs=["XAU/USD"],
-        paper_signal_bridge=True,
-    )
+    defaults = {
+        "now": NOW,
+        "permission_level": 4,
+        "governor_state": "ARMED",
+        "tripped": False,
+        "session_open": True,
+        "session_name": "LONDON+NEW_YORK",
+        "queue_pending": 0,
+        "paper_trades_since_experiment": 0,
+        "eligible_strategies": 0,
+        "paper_pairs": ["XAU/USD"],
+        "paper_signal_bridge": True,
+    }
     defaults.update(over)
     return DirectorContext(**defaults)
 
@@ -332,3 +336,157 @@ def test_no_live_order_action_is_reachable():
     assert all("order" not in key for key in ALLOWED_ACTIONS)
     assert all("live" not in key for key in ALLOWED_ACTIONS)
     assert "paper_trade" in ALLOWED_ACTIONS
+
+
+@pytest.mark.asyncio
+async def test_permission_read_uses_max_active_user_and_caps_at_execution(
+    session_factory,
+):
+    async with session_factory() as session:
+        session.add(
+            User(
+                username="human",
+                email="human@example.com",
+                password_hash="x",
+                permission_level=4,
+                is_active=True,
+            )
+        )
+        session.add(
+            User(
+                username="inactive",
+                email="inactive@example.com",
+                password_hash="x",
+                permission_level=4,
+                is_active=False,
+            )
+        )
+        await session.commit()
+
+    assert (
+        await resolve_permission_level(
+            ceiling=4, session_factory=session_factory
+        )
+        == 3
+    )
+    assert (
+        await resolve_permission_level(
+            ceiling=1, session_factory=session_factory
+        )
+        == 1
+    )
+
+
+@pytest.mark.asyncio
+async def test_scheduler_reads_permission_every_tick(session_factory):
+    values = [4, 0]
+
+    async def provider() -> int:
+        return values.pop(0)
+
+    async def signal():
+        return {"pair": "XAU/USD"}
+
+    scheduler = DirectorScheduler(
+        permission_level=0,
+        permission_ceiling=4,
+        permission_provider=provider,
+        session_factory=session_factory,
+        now=NOW,
+        signal_provider=signal,
+    )
+    first = await scheduler.snapshot()
+    second = await scheduler.snapshot()
+
+    assert first["permission_level"] == 3  # level 4 is never delivered
+    assert second["permission_level"] == 0
+    paper = {d["key"]: d for d in second["triggers"]}["paper_trade"]
+    assert paper["status"] == SKIPPED
+
+
+@pytest.mark.asyncio
+async def test_permission_provider_failure_fails_closed(session_factory):
+    async def provider() -> int:
+        raise RuntimeError("permission store unavailable")
+
+    scheduler = DirectorScheduler(
+        permission_level=4,
+        permission_provider=provider,
+        session_factory=session_factory,
+        now=NOW,
+    )
+    result = await scheduler.snapshot()
+    assert result["permission_level"] == 0
+
+
+@pytest.mark.asyncio
+async def test_director_lease_is_single_flight_and_expires(session_factory):
+    assert await acquire_director_lock(
+        owner="first",
+        ttl_seconds=60,
+        now=NOW,
+        session_factory=session_factory,
+    )
+    assert not await acquire_director_lock(
+        owner="second",
+        ttl_seconds=60,
+        now=NOW + timedelta(seconds=59),
+        session_factory=session_factory,
+    )
+    assert await acquire_director_lock(
+        owner="second",
+        ttl_seconds=60,
+        now=NOW + timedelta(seconds=61),
+        session_factory=session_factory,
+    )
+    # The first owner can no longer release the second owner's lease.
+    assert not await release_director_lock(
+        owner="first", session_factory=session_factory
+    )
+    assert await release_director_lock(
+        owner="second", session_factory=session_factory
+    )
+
+
+@pytest.mark.asyncio
+async def test_tick_refuses_when_another_process_holds_the_lease(
+    session_factory,
+):
+    assert await acquire_director_lock(
+        owner="other-process",
+        ttl_seconds=60,
+        now=NOW,
+        session_factory=session_factory,
+    )
+    scheduler = DirectorScheduler(
+        permission_level=4,
+        session_factory=session_factory,
+        now=NOW,
+        lock_owner="this-process",
+    )
+    result = await scheduler.tick(execute=False)
+
+    assert result["executed"] is False
+    assert "lease" in result["reason"]
+    assert result["decisions"] == []
+
+
+@pytest.mark.asyncio
+async def test_tick_releases_its_lease_for_the_next_process(session_factory):
+    scheduler = DirectorScheduler(
+        permission_level=4,
+        session_factory=session_factory,
+        now=NOW,
+        lock_owner="this-process",
+        lock_ttl_seconds=60,
+    )
+    result = await scheduler.tick(execute=False)
+    assert result["permission_level"] == 3
+    assert result["decisions"]
+
+    assert await acquire_director_lock(
+        owner="next-process",
+        ttl_seconds=60,
+        now=NOW,
+        session_factory=session_factory,
+    )

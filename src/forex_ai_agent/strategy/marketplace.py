@@ -4,16 +4,22 @@ from __future__ import annotations
 
 import asyncio
 from collections import defaultdict
-from dataclasses import dataclass, field
+from dataclasses import asdict, dataclass, field
 from datetime import datetime, timedelta
 from enum import Enum
-from typing import Any, Callable, Dict, List, Optional, Set, Tuple
+from typing import TYPE_CHECKING, Any, Callable, Dict, List, Optional, Set, Tuple
 from uuid import uuid4
 
 from forex_ai_agent.core.event_bus import EventBus, InMemoryEventBus
 from forex_ai_agent.strategy.versioning import StrategyVersion, StrategyVersionManager
 from forex_ai_agent.strategy.ab_testing import ABTestManager, ABTestConfig, VariantConfig
 from forex_ai_agent.strategy.regression import RegressionMonitor, RegressionConfig
+
+if TYPE_CHECKING:  # pragma: no cover - annotation-only import
+    from forex_ai_agent.research.multi_agent.report_generator import (
+        ReportConfig,
+        ResearchReportGenerator,
+    )
 
 
 class ActivationStatus(Enum):
@@ -669,11 +675,15 @@ class StrategyMarketplace:
 
 
 def create_report_generator(
-    config: ReportConfig = None,
+    config: "ReportConfig" = None,
     knowledge_agent=None,
     event_bus=None,
-) -> ResearchReportGenerator:
+) -> "ResearchReportGenerator":
     """Create a research report generator."""
+    from forex_ai_agent.research.multi_agent.report_generator import (
+        ResearchReportGenerator,
+    )
+
     return ResearchReportGenerator(
         config=config,
         knowledge_agent=knowledge_agent,

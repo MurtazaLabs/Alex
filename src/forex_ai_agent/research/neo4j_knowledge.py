@@ -10,7 +10,7 @@ import asyncio
 import logging
 from dataclasses import dataclass, field
 from datetime import datetime
-from typing import Any, Dict, List, Optional, Set, Tuple
+from typing import TYPE_CHECKING, Any, Dict, List, Optional, Set, Tuple
 from uuid import uuid4
 
 from neo4j import AsyncGraphDatabase, AsyncDriver, AsyncSession
@@ -26,6 +26,9 @@ from forex_ai_agent.research.models import (
     Claim,
     Source,
 )
+
+if TYPE_CHECKING:  # pragma: no cover - annotation-only import
+    from forex_ai_agent.research.agents.knowledge import KnowledgeConfig
 
 logger = logging.getLogger(__name__)
 

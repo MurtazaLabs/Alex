@@ -146,7 +146,15 @@ def _calculate_trade_metrics(trades: List[Dict]) -> TradeMetrics:
     r_multiples = []
     for t in trades:
         if t.get("sl") and t.get("entry_price"):
-            risk = abs(t["entry_price"] - t["sl"]) * t.get("volume", 1) * 100000
+            from .execution import contract_size_for, quote_to_account_for
+
+            symbol = str(t.get("symbol") or "")
+            risk = (
+                abs(t["entry_price"] - t["sl"])
+                * t.get("volume", 1)
+                * contract_size_for(symbol)
+                * quote_to_account_for(symbol)
+            )
             if risk > 0:
                 r_multiples.append(t.get("profit", 0) / risk)
 
@@ -229,7 +237,7 @@ def _calculate_portfolio_metrics(
     dd_duration = 0
     max_dd_duration = 0
     in_drawdown = False
-    for i, dd in enumerate(drawdown):
+    for dd in drawdown:
         if dd > 0:
             if not in_drawdown:
                 in_drawdown = True

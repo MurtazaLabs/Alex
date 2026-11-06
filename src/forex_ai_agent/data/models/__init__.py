@@ -16,7 +16,7 @@ from .trading import Position, PaperTrade, Trade, UUID4
 from .autonomy import StrategyProbation
 from .user import User, UserPreferences, Watchlist
 from .agent import AgentExperiment, ConversationThread, ConversationMessage
-from .governance import ActivityEvent, PermissionAudit
+from .governance import ActivityEvent, DirectorLock, PermissionAudit
 from .capital import CapitalPolicyVersion
 from .instrument import Instrument, VALIDATION_STATES
 from .enums import (
@@ -72,6 +72,7 @@ __all__ = [
     "VALIDATION_STATES",
     "PermissionAudit",
     "ActivityEvent",
+    "DirectorLock",
     "CapitalPolicyVersion",
     # Enums
     "SignalStatus",

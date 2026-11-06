@@ -27,11 +27,12 @@ from dataclasses import dataclass, field
 from datetime import datetime, timedelta
 from typing import Any, Awaitable, Callable, Dict, List, Optional
 
-from sqlalchemy import select
+from sqlalchemy import delete, func, or_, select, update
+from sqlalchemy.exc import IntegrityError
 
 from ..core.permission_manager import PermissionLevel
 from ..data.database import get_session_factory
-from ..data.models.governance import ActivityEvent
+from ..data.models.governance import ActivityEvent, DirectorLock
 from ..execution.live.sessions import SessionFilter
 
 logger = logging.getLogger(__name__)
@@ -71,6 +72,14 @@ EXPERIMENT_TRADE_THRESHOLD = 20
 COMPARISON_TRADE_THRESHOLD = 30
 #: Cadence for a research cycle when the queue is empty.
 RESEARCH_WEEKLY_SECONDS = 7 * 24 * 3600
+
+#: The director never receives live authority, even when the environment
+#: ceiling is AUTONOMOUS(4).  Level 4 requires a signed live window.
+DIRECTOR_MAX_PERMISSION = PermissionLevel.EXECUTION
+
+#: Database lease name + crash-recovery TTL for single-flight ticks.
+DIRECTOR_LOCK_NAME = "director"
+DIRECTOR_LOCK_TTL_SECONDS = 30 * 60
 
 
 @dataclass(frozen=True)
@@ -250,15 +259,25 @@ def evaluate(context: DirectorContext) -> List[DirectorDecision]:
         last_attempt = context.last_attempt.get(spec.key)
         next_due = _due_at(spec, last_done)
 
-        def decision(status: str, reason: str, **payload: Any) -> DirectorDecision:
+        def decision(
+            status: str,
+            reason: str,
+            *,
+            # Bind the loop variables at definition time (B023): the closure
+            # is called inside this iteration, but capturing by default makes
+            # late-binding impossible if that ever changes.
+            _spec: TriggerSpec = spec,
+            _next_due: Optional[str] = next_due,
+            **payload: Any,
+        ) -> DirectorDecision:
             return DirectorDecision(
-                key=spec.key,
-                title=spec.title,
-                action=spec.key,
+                key=_spec.key,
+                title=_spec.title,
+                action=_spec.key,
                 status=status,
                 reason=reason,
-                mutating=spec.mutating,
-                next_due=next_due,
+                mutating=_spec.mutating,
+                next_due=_next_due,
                 payload=payload,
             )
 
@@ -441,6 +460,146 @@ def _parse_director_events(rows: List[ActivityEvent]) -> tuple[Dict[str, datetim
     return last_done, last_attempt
 
 
+async def resolve_permission_level(
+    *,
+    ceiling: int = DIRECTOR_MAX_PERMISSION,
+    session_factory: Optional[Any] = None,
+) -> int:
+    """Read the highest active human permission on every tick.
+
+    Never trusts a cached constructor value: a human downgrade must take
+    effect on the next tick, not after a restart.  Reads fail closed to 0,
+    and the result is always capped by both ``ceiling`` and EXECUTION(3).
+    """
+    cap = max(0, min(int(ceiling), DIRECTOR_MAX_PERMISSION))
+    factory = session_factory or get_session_factory()
+    try:
+        from ..data.models.user import User
+
+        async with factory() as session:
+            value = (
+                await session.execute(
+                    select(func.max(User.permission_level)).where(
+                        User.is_active.is_(True)
+                    )
+                )
+            ).scalar()
+    except Exception as exc:  # noqa: BLE001 — unreadable permissions deny
+        logger.warning(
+            "director_permission_read_failed: %s: %s",
+            type(exc).__name__,
+            exc,
+        )
+        return 0
+    return max(0, min(cap, int(value or 0)))
+
+
+# ---------------------------------------------------------------------------
+# Single-flight lease (DB arbiter between processes)
+# ---------------------------------------------------------------------------
+
+
+async def acquire_director_lock(
+    *,
+    owner: str,
+    ttl_seconds: int = DIRECTOR_LOCK_TTL_SECONDS,
+    now: Optional[datetime] = None,
+    session_factory: Optional[Any] = None,
+    name: str = DIRECTOR_LOCK_NAME,
+) -> bool:
+    """Claim the director lease, or return False when another process holds it.
+
+    The row is updated only when the current lease has expired (or belongs
+    to this owner).  When no row exists both processes race to insert; the
+    unique ``name`` lets exactly one win.  An expired lease is therefore
+    recoverable without human intervention.
+    """
+    at = now or datetime.utcnow()
+    expires = at + timedelta(seconds=max(1, int(ttl_seconds)))
+    factory = session_factory or get_session_factory()
+
+    async with factory() as session:
+        result = await session.execute(
+            update(DirectorLock)
+            .where(DirectorLock.name == name)
+            .where(
+                or_(
+                    DirectorLock.expires_at <= at,
+                    DirectorLock.owner == owner,
+                )
+            )
+            .values(owner=owner, acquired_at=at, expires_at=expires)
+        )
+        if result.rowcount:
+            await session.commit()
+            return True
+
+        existing = (
+            await session.execute(
+                select(DirectorLock.id).where(DirectorLock.name == name)
+            )
+        ).scalar_one_or_none()
+        if existing is not None:
+            await session.rollback()
+            return False
+
+        session.add(
+            DirectorLock(
+                name=name,
+                owner=owner,
+                acquired_at=at,
+                expires_at=expires,
+            )
+        )
+        try:
+            await session.commit()
+        except IntegrityError:
+            await session.rollback()
+            return False
+    return True
+
+
+async def renew_director_lock(
+    *,
+    owner: str,
+    ttl_seconds: int = DIRECTOR_LOCK_TTL_SECONDS,
+    now: Optional[datetime] = None,
+    session_factory: Optional[Any] = None,
+    name: str = DIRECTOR_LOCK_NAME,
+) -> bool:
+    """Extend a lease this process already owns."""
+    at = now or datetime.utcnow()
+    expires = at + timedelta(seconds=max(1, int(ttl_seconds)))
+    factory = session_factory or get_session_factory()
+    async with factory() as session:
+        result = await session.execute(
+            update(DirectorLock)
+            .where(DirectorLock.name == name, DirectorLock.owner == owner)
+            .values(expires_at=expires)
+        )
+        await session.commit()
+        return bool(result.rowcount)
+
+
+async def release_director_lock(
+    *,
+    owner: str,
+    session_factory: Optional[Any] = None,
+    name: str = DIRECTOR_LOCK_NAME,
+) -> bool:
+    """Release this owner's lease.  Another owner's lease is never deleted."""
+    factory = session_factory or get_session_factory()
+    async with factory() as session:
+        result = await session.execute(
+            delete(DirectorLock).where(
+                DirectorLock.name == name,
+                DirectorLock.owner == owner,
+            )
+        )
+        await session.commit()
+        return bool(result.rowcount)
+
+
 async def load_context(
     *,
     permission_level: int,
@@ -497,7 +656,7 @@ async def load_context(
             if last_experiment is not None:
                 stmt = stmt.where(PaperTrade.closed_at >= last_experiment)
             trades_since = len(
-                ((await session.execute(stmt)).scalars().all())
+                (await session.execute(stmt)).scalars().all()
             )
 
             from ..data.models.autonomy import StrategyProbation
@@ -572,8 +731,26 @@ class DirectorScheduler:
         experiment_enqueuer: Optional[ExperimentEnqueuer] = None,
         comparison_runner: Optional[ComparisonRunner] = None,
         decay_provider: Optional[DecayProvider] = None,
+        permission_provider: Optional[
+            Callable[[], Awaitable[int]]
+        ] = None,
+        permission_ceiling: Optional[int] = None,
+        lock_owner: Optional[str] = None,
+        lock_ttl_seconds: int = DIRECTOR_LOCK_TTL_SECONDS,
     ) -> None:
         self.permission_level = int(permission_level)
+        self.permission_ceiling = max(
+            0,
+            min(
+                int(
+                    permission_ceiling
+                    if permission_ceiling is not None
+                    else permission_level
+                ),
+                DIRECTOR_MAX_PERMISSION,
+            ),
+        )
+        self.permission_provider = permission_provider
         self.governor = governor or {}
         self.session_factory = session_factory or get_session_factory()
         self.now = now
@@ -584,11 +761,30 @@ class DirectorScheduler:
         self.experiment_enqueuer = experiment_enqueuer
         self.comparison_runner = comparison_runner
         self.decay_provider = decay_provider
+        self.lock_owner = lock_owner
+        self.lock_ttl_seconds = max(1, int(lock_ttl_seconds))
         self._lock = False
+
+    async def _resolve_permission(self) -> int:
+        """Read live permission; a failed read fails closed to OBSERVE."""
+        if self.permission_provider is None:
+            return max(
+                0, min(self.permission_ceiling, self.permission_level)
+            )
+        try:
+            value = int(await self.permission_provider())
+        except Exception as exc:  # noqa: BLE001 — unknown permission denies
+            logger.warning(
+                "director_permission_provider_failed: %s: %s",
+                type(exc).__name__,
+                exc,
+            )
+            return 0
+        return max(0, min(self.permission_ceiling, value))
 
     async def context(self) -> DirectorContext:
         context = await load_context(
-            permission_level=self.permission_level,
+            permission_level=await self._resolve_permission(),
             governor=self.governor,
             now=self.now,
             session_filter=self.session_filter,
@@ -623,7 +819,12 @@ class DirectorScheduler:
         }
 
     async def tick(self, *, execute: bool = True) -> Dict[str, Any]:
-        """Evaluate once; execute due actions only when ``execute`` is true."""
+        """Evaluate once; execute due actions only when ``execute`` is true.
+
+        With ``lock_owner`` set, a database lease also guards against a
+        second process running the same trigger set.  The in-process flag
+        keeps a single event loop from overlapping its own ticks.
+        """
         if self._lock:
             return {
                 "executed": False,
@@ -631,7 +832,22 @@ class DirectorScheduler:
                 "decisions": [],
             }
         self._lock = True
+        leased = False
         try:
+            if self.lock_owner:
+                leased = await acquire_director_lock(
+                    owner=self.lock_owner,
+                    ttl_seconds=self.lock_ttl_seconds,
+                    now=self.now,
+                    session_factory=self.session_factory,
+                )
+                if not leased:
+                    return {
+                        "executed": False,
+                        "reason": "another director tick holds the database lease",
+                        "decisions": [],
+                    }
+
             context = await self.context()
             decisions = evaluate(context)
             results: List[DirectorDecision] = []
@@ -655,6 +871,25 @@ class DirectorScheduler:
                     results.append(decision)
                     continue
 
+                if leased:
+                    renewed = await renew_director_lock(
+                        owner=self.lock_owner,
+                        ttl_seconds=self.lock_ttl_seconds,
+                        now=self.now,
+                        session_factory=self.session_factory,
+                    )
+                    if not renewed:
+                        decision.status = ERROR
+                        decision.reason = (
+                            "director lease was lost before the action ran; "
+                            "the action was not executed"
+                        )
+                        await self._record(
+                            decision, decision.status, decision.reason
+                        )
+                        results.append(decision)
+                        break
+
                 outcome = await self._execute(decision, context)
                 decision.status = outcome.status
                 decision.reason = outcome.reason
@@ -665,9 +900,22 @@ class DirectorScheduler:
             return {
                 "executed": bool(execute),
                 "now": context.now.isoformat(),
+                "permission_level": context.permission_level,
                 "decisions": [d.to_dict() for d in results],
             }
         finally:
+            if leased:
+                try:
+                    await release_director_lock(
+                        owner=self.lock_owner,
+                        session_factory=self.session_factory,
+                    )
+                except Exception as exc:  # noqa: BLE001 — TTL recovers it
+                    logger.warning(
+                        "director_lease_release_failed: %s: %s",
+                        type(exc).__name__,
+                        exc,
+                    )
             self._lock = False
 
     async def _record(
@@ -741,9 +989,11 @@ class DirectorScheduler:
             )
         signal = await self.signal_provider()
         if not signal:
-            return ActionOutcome(
-                SKIPPED, "no valid paper signal at this session open"
+            reason = str(
+                getattr(self.signal_provider, "last_reason", "")
+                or "no valid paper signal at this session open"
             )
+            return ActionOutcome(SKIPPED, reason)
         if self.paper_executor is None:
             return ActionOutcome(
                 SKIPPED,
@@ -752,7 +1002,12 @@ class DirectorScheduler:
             )
         result = await self.paper_executor(signal)
         reason = str(result.get("reason") or "paper trade opened under the paper engine")
-        return ActionOutcome(DONE, reason, {"result": result})
+        status = str(result.get("status") or DONE).upper()
+        if status in {"OPEN", DONE}:
+            status = DONE
+        elif status not in {SKIPPED, ERROR}:
+            status = DONE
+        return ActionOutcome(status, reason, {"result": result})
 
     async def _enqueue_experiment(self, context: DirectorContext) -> ActionOutcome:
         pair = (context.paper_pairs or [""])[0]

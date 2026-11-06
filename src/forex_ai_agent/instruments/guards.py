@@ -96,11 +96,16 @@ class NewsCheck:
                 if isinstance(self.event, dict)
                 else getattr(self.event, "title", None)
             )
-            raw_ts = (
-                self.event.get("timestamp")
-                if isinstance(self.event, dict)
-                else getattr(self.event, "timestamp", None)
-            )
+            if isinstance(self.event, dict):
+                raw_ts = (
+                    self.event.get("timestamp")
+                    or self.event.get("scheduled_time")
+                )
+            else:
+                raw_ts = (
+                    getattr(self.event, "timestamp", None)
+                    or getattr(self.event, "scheduled_time", None)
+                )
             timestamp = raw_ts.isoformat() if hasattr(raw_ts, "isoformat") else raw_ts
         return {
             "blocked": self.blocked,
@@ -252,17 +257,24 @@ def check_flatten(
 # ---------------------------------------------------------------------------
 
 
+def _impact_text(value: Any) -> str:
+    """Normalize a plain string or ``NewsImpact`` enum to lower-case text."""
+    raw = getattr(value, "value", value)
+    return str(raw if raw is not None else "high").strip().lower()
+
+
 def _event_fields(event: Any) -> tuple:
     if isinstance(event, dict):
         return (
-            event.get("timestamp"),
+            event.get("timestamp") or event.get("scheduled_time"),
             str(event.get("title") or ""),
-            str(event.get("impact") or "high"),
+            _impact_text(event.get("impact")),
         )
     return (
-        getattr(event, "timestamp", None),
+        getattr(event, "timestamp", None)
+        or getattr(event, "scheduled_time", None),
         str(getattr(event, "title", "") or ""),
-        str(getattr(event, "impact", "high") or "high"),
+        _impact_text(getattr(event, "impact", "high")),
     )
 
 

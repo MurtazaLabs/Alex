@@ -17,6 +17,8 @@ from dataclasses import asdict, is_dataclass
 from datetime import datetime
 from typing import Any, Dict, List, Optional, Sequence
 
+from forex_ai_agent.utils.timeframes import Timeframe
+
 logger = logging.getLogger(__name__)
 
 # Bump when the set of fields (or their meaning) changes so stored repros

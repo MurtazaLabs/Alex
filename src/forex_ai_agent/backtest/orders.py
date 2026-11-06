@@ -27,6 +27,9 @@ from forex_ai_agent.backtest.execution import (
     DEFAULT_SPREADS,
     DEFAULT_COMMISSION,
     DEFAULT_SWAP,
+    contract_size_for,
+    price_per_unit_for,
+    quote_to_account_for,
 )
 
 
@@ -167,10 +170,11 @@ class OrderManager:
             spread, context.atr_pips, context.timestamp
         )
 
+        unit = price_per_unit_for(order.symbol)
         if order.side == OrderSide.BUY:
-            fill_price = context.current_candle["close"] + (spread + slippage) * 0.0001
+            fill_price = context.current_candle["close"] + (spread + slippage) * unit
         else:
-            fill_price = context.current_candle["close"] - (spread + slippage) * 0.0001
+            fill_price = context.current_candle["close"] - (spread + slippage) * unit
 
         commission = self.commission_model.calculate_commission(
             order.symbol, order.volume, fill_price, order.side
@@ -254,10 +258,11 @@ class OrderManager:
             spread, context.atr_pips, context.timestamp
         )
 
+        unit = price_per_unit_for(order.symbol)
         if order.side == OrderSide.BUY:
-            fill_price = max(order.stop_price, candle["open"]) + (spread + slippage) * 0.0001
+            fill_price = max(order.stop_price, candle["open"]) + (spread + slippage) * unit
         else:
-            fill_price = min(order.stop_price, candle["open"]) - (spread + slippage) * 0.0001
+            fill_price = min(order.stop_price, candle["open"]) - (spread + slippage) * unit
 
         commission = self.commission_model.calculate_commission(
             order.symbol, order.volume, fill_price, order.side
@@ -334,11 +339,15 @@ class PositionManager:
         _ts = timestamp or datetime.utcnow()
         _open_ts = position.open_time or _ts  # Stage D: never crash on missing open_time
 
-        # Calculate profit
+        # Calculate profit with the instrument's own contract/quote math.
+        notional = (
+            contract_size_for(position.symbol)
+            * quote_to_account_for(position.symbol)
+        )
         if position.side == OrderSide.BUY:
-            profit = (price - position.open_price) * position.volume * 100000
+            profit = (price - position.open_price) * position.volume * notional
         else:
-            profit = (position.open_price - price) * position.volume * 100000
+            profit = (position.open_price - price) * position.volume * notional
 
         profit -= position.commission + commission
         profit += position.swap
@@ -397,11 +406,19 @@ class PositionManager:
 
             position.current_price = current_price
 
-            # Calculate unrealized P&L
+            # Calculate unrealized P&L with the instrument's contract math.
+            notional = (
+                contract_size_for(position.symbol)
+                * quote_to_account_for(position.symbol)
+            )
             if position.side == OrderSide.BUY:
-                position.profit = (current_price - position.open_price) * position.volume * 100000
+                position.profit = (
+                    current_price - position.open_price
+                ) * position.volume * notional
             else:
-                position.profit = (position.open_price - current_price) * position.volume * 100000
+                position.profit = (
+                    position.open_price - current_price
+                ) * position.volume * notional
 
             # Check SL (conservative: assume the adverse extreme was hit)
             if position.sl is not None:
@@ -478,7 +495,12 @@ class PositionManager:
         """Get total notional exposure."""
         total = 0.0
         for pos in self.positions.values():
-            total += pos.volume * pos.current_price * 100000
+            total += (
+                pos.volume
+                * pos.current_price
+                * contract_size_for(pos.symbol)
+                * quote_to_account_for(pos.symbol)
+            )
         return total
 
     def get_unrealized_pnl(self) -> float:
@@ -517,7 +539,20 @@ class AccountState:
             self.max_drawdown = dd
             self.max_drawdown_pct = (dd / self.max_equity) * 100 if self.max_equity > 0 else 0
 
-    def can_open_position(self, volume: float, price: float, margin_rate: float = 0.01) -> bool:
-        """Check if enough free margin."""
-        required_margin = volume * price * 100000 * margin_rate / self.leverage
+    def can_open_position(
+        self,
+        volume: float,
+        price: float,
+        margin_rate: float = 0.01,
+        symbol: str = "",
+    ) -> bool:
+        """Check if enough free margin (instrument-aware contract size)."""
+        required_margin = (
+            volume
+            * price
+            * contract_size_for(symbol)
+            * quote_to_account_for(symbol)
+            * margin_rate
+            / self.leverage
+        )
         return self.free_margin >= required_margin

@@ -74,10 +74,31 @@ preview = true
 [tool.ruff]
 line-length = 100
 target-version = "py311"
-select = ["E", "F", "I", "UP", "W", "C90", "B", "C4", "DT", "T20", "I001"]
-ignore = ["E501", "B008", "C901"]
 
-[tool.ruff.per-file-ignores]
+[tool.ruff.lint]
+# NOTE: ruff has no `DT` rule set, so the original selector made `ruff check`
+# fail outright ("Unknown rule selector `DT`").  The nearest set is `DTZ`
+# (flake8-datetimez), which is intentionally not enabled: this codebase uses
+# naive UTC datetimes as its documented convention (`datetime.utcnow()`).
+# `I` already includes `I001`.
+select = ["E", "F", "I", "UP", "W", "C90", "B", "C4", "T20"]
+# The annotation-modernization rules are off because every module uses
+# `from __future__ import annotations` with typing.Optional/Dict/List as the
+# house style; enforcing them would rewrite ~1,100 annotations across the
+# codebase without changing behavior.  `UP017` is off for the same reason:
+# the four modules that need UTC use `datetime.timezone.utc` consistently.
+ignore = [
+    "E501",
+    "B008",
+    "C901",
+    "UP006",
+    "UP007",
+    "UP017",
+    "UP035",
+    "UP045",
+]
+
+[tool.ruff.lint.per-file-ignores]
 "tests/*" = ["S101", "D100"]
 "migrations/*" = ["D100", "D101", "D102", "D103", "D104", "E501"]
 

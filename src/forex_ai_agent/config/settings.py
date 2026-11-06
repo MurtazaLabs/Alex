@@ -51,8 +51,8 @@ class Settings(BaseSettings):
     mt5_server: Optional[str] = Field(default=None)
     mt5_path: Optional[str] = Field(default=None)
 
-    # Trading settings
-    default_risk_percent: float = Field(default=0.5, ge=0.1, le=5.0)
+    # Trading settings (mandate: 0.10-0.25% per trade)
+    default_risk_percent: float = Field(default=0.25, ge=0.1, le=5.0)
     min_risk_reward: float = Field(default=2.0, ge=1.0)
     max_total_exposure_pct: float = Field(default=5.0, ge=0.1, le=20.0)
     max_position_size_lots: float = Field(default=10.0, ge=0.1)
@@ -66,10 +66,16 @@ class Settings(BaseSettings):
     # Permission levels (0=research only ... 4=live trading)
     max_permission_level: int = Field(default=0, ge=0, le=4)
 
-    # S4 autonomy director: off by default. When enabled it runs at the
-    # environment permission ceiling and never bypasses the kill switch.
+    # S4 autonomy director: off by default. When enabled it runs at
+    # min(MAX_PERMISSION_LEVEL, 3), so level 4 never gives it live authority;
+    # it never bypasses the kill switch.
     director_enabled: bool = Field(default=False)
     director_tick_seconds: int = Field(default=900, ge=60)
+
+    # Paper lifecycle/account-sync cadence.  Runs regardless of session
+    # hours so open paper trades still hit SL/TP and flatten before the
+    # weekend; also refreshes the process-wide governor from the terminal.
+    paper_lifecycle_tick_seconds: int = Field(default=300, ge=30)
 
     # News filtering
     news_filter_enabled: bool = Field(default=True)
@@ -111,7 +117,13 @@ class Settings(BaseSettings):
     data_feed_chain: str = Field(default="mt5,yahoo,twelvedata,mock")
     twelvedata_api_key: Optional[str] = Field(default=None)
     feed_health_cooldown_s: int = Field(default=300, ge=10)
+    #: Actual broker/demo equity.  This is the account-level denominator for
+    #: capital policy and the governor; keep it in sync with the terminal.
     account_equity: float = Field(default=10_000.0, gt=0)
+    #: Starting ledger balance for PAPER P&L.  Defaults to ``account_equity``
+    #: when unset, but can be pinned so a demo deposit/withdrawal does not
+    #: silently rewrite historical paper performance.
+    paper_starting_equity: Optional[float] = Field(default=None, gt=0)
 
     # Discord notifications (webhook URL; set via DISCORD_WEBHOOK_URL env var)
     discord_webhook_url: Optional[str] = Field(default=None)

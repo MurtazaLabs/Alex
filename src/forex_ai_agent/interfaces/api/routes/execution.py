@@ -49,6 +49,133 @@ _governor = ExecutionGovernor(GovernorLimits(
 ))
 _intent_log: list = []  # recent intents (E4 persists to DB)
 
+#: Process-level account baselines.  A caller that only posts ``equity``
+#: must not reset the day's starting equity on every call (that would make
+#: the daily-loss breaker unreachable).  Broker sync may override these with
+#: the persisted live-window baselines.
+_ACCOUNT_BASELINES = {
+    "day_key": "",
+    "day_start_equity": 0.0,
+    "week_key": "",
+    "week_start_equity": 0.0,
+    "equity_hwm": 0.0,
+}
+
+
+def _roll_baselines(equity: float, at: datetime) -> tuple:
+    """Roll day/week starts at UTC boundaries and track the equity HWM."""
+    iso = at.isocalendar()
+    day_key = at.strftime("%Y-%m-%d")
+    week_key = f"{iso.year}-W{iso.week:02d}"
+    if (
+        _ACCOUNT_BASELINES["day_key"] != day_key
+        or _ACCOUNT_BASELINES["day_start_equity"] <= 0
+    ):
+        _ACCOUNT_BASELINES["day_key"] = day_key
+        _ACCOUNT_BASELINES["day_start_equity"] = equity
+    if (
+        _ACCOUNT_BASELINES["week_key"] != week_key
+        or _ACCOUNT_BASELINES["week_start_equity"] <= 0
+    ):
+        _ACCOUNT_BASELINES["week_key"] = week_key
+        _ACCOUNT_BASELINES["week_start_equity"] = equity
+    _ACCOUNT_BASELINES["equity_hwm"] = max(
+        float(_ACCOUNT_BASELINES["equity_hwm"]), equity
+    )
+    return (
+        _ACCOUNT_BASELINES["day_start_equity"],
+        _ACCOUNT_BASELINES["week_start_equity"],
+        _ACCOUNT_BASELINES["equity_hwm"],
+    )
+
+
+def sync_account_snapshot(
+    *,
+    equity: float,
+    open_positions: int,
+    daily_pnl: float = 0.0,
+    day_start_equity: Optional[float] = None,
+    week_start_equity: Optional[float] = None,
+    equity_hwm: Optional[float] = None,
+    open_stop_risk_usd: Optional[float] = None,
+    open_cluster_risk_usd: Optional[dict] = None,
+    now: Optional[datetime] = None,
+) -> dict:
+    """Feed one verified account snapshot into the policy and governor.
+
+    The governor's dollar breakers are recomputed from the mandate
+    percentages on every sync; they are never left at construction defaults.
+    ``check_breakers`` then trips the kill switch on a breach, exactly as the
+    live window runner does.
+    """
+    at = now or datetime.utcnow()
+    equity = float(equity)
+    if equity <= 0:
+        raise ValueError("equity must be positive")
+
+    rolled_day, rolled_week, rolled_hwm = _roll_baselines(equity, at)
+    day_start = (
+        float(day_start_equity)
+        if day_start_equity is not None and day_start_equity > 0
+        else rolled_day
+    )
+    week_start = (
+        float(week_start_equity)
+        if week_start_equity is not None and week_start_equity > 0
+        else rolled_week
+    )
+    hwm = max(
+        float(equity_hwm)
+        if equity_hwm is not None and equity_hwm > 0
+        else rolled_hwm,
+        equity,
+    )
+
+    # Keep the effective baselines consistent for the next caller.
+    _ACCOUNT_BASELINES["day_start_equity"] = day_start
+    _ACCOUNT_BASELINES["week_start_equity"] = week_start
+    _ACCOUNT_BASELINES["equity_hwm"] = hwm
+
+    _policy.update_account_state(
+        equity=equity,
+        open_positions=int(open_positions),
+        daily_pnl=float(daily_pnl),
+        day_start_equity=day_start,
+        week_start_equity=week_start,
+        equity_hwm=hwm,
+        open_stop_risk_usd=open_stop_risk_usd,
+        open_cluster_risk_usd=open_cluster_risk_usd,
+        now=at,
+    )
+
+    _governor.limits.daily_loss_limit = max(
+        0.01, round(day_start * (_caps.max_daily_loss_pct / 100.0), 2)
+    )
+    _governor.limits.weekly_loss_limit = max(
+        0.01, round(week_start * (_caps.max_weekly_loss_pct / 100.0), 2)
+    )
+    _governor.limits.max_drawdown = max(
+        0.01, round(hwm * (_caps.max_drawdown_pct / 100.0), 2)
+    )
+    _governor.check_breakers(
+        equity=equity,
+        day_start_equity=day_start,
+        peak_equity=hwm,
+        open_positions=int(open_positions),
+        now=at,
+        week_start_equity=week_start,
+    )
+    return {
+        "equity": round(equity, 2),
+        "open_positions": int(open_positions),
+        "day_start_equity": round(day_start, 2),
+        "week_start_equity": round(week_start, 2),
+        "equity_hwm": round(hwm, 2),
+        "daily_loss_limit": _governor.limits.daily_loss_limit,
+        "max_drawdown": _governor.limits.max_drawdown,
+        "governor": governor_snapshot(),
+    }
+
 
 def governor_snapshot() -> dict:
     """Read-only governor state for other read-only surfaces (Monitor/S4).
@@ -112,15 +239,24 @@ class TripRequest(BaseModel):
 
 @router.post("/account-state")
 async def update_account_state(req: AccountStateRequest) -> dict:
-    """Update the policy's view of the account (call each trading cycle)."""
-    _policy.update_account_state(
+    """Update the policy's view of the account (call each trading cycle).
+
+    The governor's dollar breakers are recomputed here from the mandate
+    percentages and the tracked day/week/HWM baselines, so a caller can no
+    longer leave them seeded for a different account size.
+    """
+    snapshot = sync_account_snapshot(
         equity=req.equity,
         open_positions=req.open_positions,
         daily_pnl=req.daily_pnl,
+        now=datetime.utcnow(),
     )
-    # Update the governor's dollar halt from the fresh equity (mandate % constant)
-    _governor.limits.daily_loss_limit = req.equity * (_caps.max_daily_loss_pct / 100.0)
-    return {"status": "ok", "equity": req.equity, "open_positions": req.open_positions}
+    return {
+        "status": "ok",
+        "equity": req.equity,
+        "open_positions": req.open_positions,
+        "governor": snapshot["governor"],
+    }
 
 
 # ---------------------------------------------------------------------------

@@ -9,11 +9,19 @@ from __future__ import annotations
 from datetime import datetime
 from typing import Any, Dict, List, Optional
 
-from sqlalchemy import BigInteger, DateTime, ForeignKey, Numeric, String, Text, UniqueConstraint
-from sqlalchemy.orm import Mapped, mapped_column, relationship
+from sqlalchemy import (
+    BigInteger,
+    DateTime,
+    Numeric,
+    String,
+    Text,
+    UniqueConstraint,
+    func,
+    select,
+)
+from sqlalchemy.orm import Mapped, mapped_column
 
-from .base import Base, JSONType, UUIDPkMixin, TimestampMixin
-from .enums import Direction
+from ..models.base import Base, JSONType
 
 
 class StructureEventDB(Base):
@@ -32,33 +40,42 @@ class StructureEventDB(Base):
     __tablename__ = "structure_events"
 
     __table_args__ = (
-        UniqueConstraint("pair_id", "timeframe", "type", "index", name="uq_structure_events_pair_tf_type_idx"),
+        UniqueConstraint(
+            "pair_id",
+            "timeframe",
+            "type",
+            "index",
+            name="uq_structure_events_pair_tf_type_idx",
+        ),
     )
 
-    id: Mapped[int] = mapped_column(BigSerial, primary_key=True)
+    id: Mapped[int] = mapped_column(
+        BigInteger, primary_key=True, autoincrement=True
+    )
     pair_id: Mapped[str] = mapped_column(String(20), nullable=False)
     timeframe: Mapped[str] = mapped_column(String(10), nullable=False)
-    type: Mapped[str] = mapped_column(String(20), nullable=False)  # BOS | CHoCH | LIQUIDITY_SWEEP | BREAKOUT | RETEST
-    direction: Mapped[str] = mapped_column(String(10), nullable=False)  # LONG | SHORT | NONE
+    type: Mapped[str] = mapped_column(
+        String(20), nullable=False
+    )  # BOS | CHoCH | LIQUIDITY_SWEEP | BREAKOUT | RETEST
+    direction: Mapped[str] = mapped_column(
+        String(10), nullable=False
+    )  # LONG | SHORT | NONE
     index: Mapped[int] = mapped_column(BigInteger, nullable=False)
     level: Mapped[float] = mapped_column(Numeric(15, 5), nullable=True)
     price: Mapped[float] = mapped_column(Numeric(15, 5), nullable=False)
-    confidence: Mapped[float] = mapped_column(Numeric(3, 2), default=0.5)  # 0.00 - 1.00
+    confidence: Mapped[float] = mapped_column(
+        Numeric(3, 2), default=0.5
+    )  # 0.00 - 1.00
     details: Mapped[str] = mapped_column(Text, nullable=True)
     explanation: Mapped[str] = mapped_column(Text, nullable=True)
     source_candles: Mapped[str] = mapped_column(
-        JSONType, default=lambda: "[]"  # JSON array of candle indices
+        JSONType, default=list  # JSON array of candle indices
     )
     created_at: Mapped[datetime] = mapped_column(
-        DateTime(timezone=True), server_default="now(), onupdate=now()"
+        DateTime(timezone=True), server_default=func.now()
     )
 
-    # Relationship to pair
-    pair: Mapped["PairDB"] = relationship(
-        back_populates="structure_events", cascade="all, delete-orphan"
-    )
-
-    def to_dict(self) -> Dict[str, any]:
+    def to_dict(self) -> Dict[str, Any]:
         """Serialize to dictionary for API responses."""
         return {
             "id": self.id,
@@ -77,11 +94,6 @@ class StructureEventDB(Base):
         }
 
 
-# Update PairDB to add relationship
-# (This would be in models/market.py - we add the relationship there)
-
-
-# Helper function to persist a structure event
 async def persist_structure_event(
     pair_symbol: str,
     timeframe: str,
@@ -96,25 +108,30 @@ async def persist_structure_event(
     source_candles: Optional[List[int]] = None,
     db_session=None,
 ) -> StructureEventDB:
-    """Persist a structure event to the database."""
+    """Persist a structure event to an async database session.
 
-    from .models.market import PairDB
+    The pair must already be registered: this helper never invents an
+    instrument (and therefore never invents contract/pip metadata).
+    """
+    if db_session is None:
+        raise ValueError("persist_structure_event requires an AsyncSession")
 
-    # Get or create the pair
-    pair = db_session.query(StructureEventDB).filter_by(pair_id=pair_symbol).first()
-    # Actually we need to query the Pair table first
-    from .models import PairDB as PairTable
+    from ..models.market import Pair
 
-    pair_row = db_session.query(PairTable).filter_by(symbol=pair_symbol).first()
-    if not pair_row:
-        # Create pair if not exists
-        pair_row = PairTable(symbol=pair_symbol)
-        db_session.add(pair_row)
-        db_session.flush()
+    pair_row = (
+        (
+            await db_session.execute(
+                select(Pair).where(Pair.symbol == pair_symbol)
+            )
+        )
+        .scalars()
+        .first()
+    )
+    if pair_row is None:
+        raise ValueError(f"pair {pair_symbol!r} is not registered")
 
-    # Create the structure event
     event = StructureEventDB(
-        pair_id=pair_symbol,
+        pair_id=str(pair_row.symbol),
         timeframe=timeframe,
         type=event_type,
         direction=direction,
@@ -128,14 +145,13 @@ async def persist_structure_event(
     )
 
     db_session.add(event)
-    db_session.flush()
+    await db_session.flush()
 
     return event
 
 
-# Convenience function for batch persistence
 async def persist_structure_events_batch(
-    events: List[Dict[str, any]],
+    events: List[Dict[str, Any]],
     db_session,
 ) -> List[StructureEventDB]:
     """Persist multiple structure events in a batch."""
