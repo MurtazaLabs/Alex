@@ -39,6 +39,7 @@ from .routes import (
     watchlist_router,
 )
 from .routes.alex import router as alex_router
+from .routes.knowledge import router as knowledge_router
 
 logger = get_logger(__name__)
 
@@ -357,6 +358,7 @@ def create_app(settings=None, event_bus: EventBus = None) -> FastAPI:
     app.include_router(execution_router, prefix=api_prefix)
     app.include_router(instruments_router, prefix=api_prefix)
     app.include_router(foundations_router, prefix=api_prefix)
+    app.include_router(knowledge_router, prefix=api_prefix)
 
     # Service overview (the mount below owns "/" for the SPA).
     @app.get("/api")

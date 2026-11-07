@@ -39,7 +39,7 @@
   filter: blur(28px);
 }
 
-/* Knowledge shell upload placeholder (S5 wires the real upload) */
+/* Knowledge upload (S5): drag/drop target for content-addressed documents */
 .upload-box {
   margin-top: var(--sp-4);
   padding: var(--sp-5);
@@ -51,6 +51,8 @@
 }
 .upload-box .big { display: block; font-size: 1.7rem; color: var(--text-muted); margin-bottom: 6px; }
 .upload-box .hint { margin-top: 6px; }
+.upload-box.dragover { border-color: var(--accent); background: var(--accent-dim); color: var(--text-primary); }
+.upload-box.busy { opacity: 0.6; pointer-events: none; }
 
 /* Tables */
 .table-wrap { overflow-x: auto; }

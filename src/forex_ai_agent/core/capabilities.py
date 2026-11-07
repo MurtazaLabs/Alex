@@ -35,10 +35,10 @@ FEATURE_FLAGS: Dict[str, bool] = {
     "capability_registry": True,
     "capital_policy": True,
     "gold_validation_ladder": True,
-    "knowledge_documents": False,
+    "knowledge_documents": True,
     "advisor_chat": False,
     "subagents": False,
-    "obsidian_memory": False,
+    "obsidian_memory": True,
 }
 
 #: Human-readable authority granted by each level.  Tool diffs are generated

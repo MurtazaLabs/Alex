@@ -127,6 +127,43 @@ def test_capital_policy_is_seeded_once_and_dropped(alembic_env):
     assert "capital_policy" not in tables
 
 
+def test_knowledge_tables_are_created_and_dropped(alembic_env):
+    """0005 adds the S5 document tables without touching earlier schema."""
+    import sqlite3
+
+    cfg = alembic_env
+    command.upgrade(cfg, "head")
+    db_path = cfg.get_main_option("sqlalchemy.url").replace(
+        "sqlite+aiosqlite:///", ""
+    )
+    conn = sqlite3.connect(db_path)
+    tables = {
+        row[0]
+        for row in conn.execute(
+            "SELECT name FROM sqlite_master WHERE type='table'"
+        ).fetchall()
+    }
+    conn.close()
+
+    assert {"documents", "document_chunks", "document_actions"} <= tables
+    # Earlier slices are untouched.
+    assert {"pairs", "signals", "capital_policy"} <= tables
+
+    command.downgrade(cfg, "0004")
+    conn = sqlite3.connect(db_path)
+    tables = {
+        row[0]
+        for row in conn.execute(
+            "SELECT name FROM sqlite_master WHERE type='table'"
+        ).fetchall()
+    }
+    conn.close()
+    assert "documents" not in tables
+    assert "document_chunks" not in tables
+    assert "document_actions" not in tables
+    assert "capital_policy" in tables
+
+
 def test_downgrade_drops_all_tables(alembic_env):
     command.upgrade(alembic_env, "head")
     command.downgrade(alembic_env, "base")

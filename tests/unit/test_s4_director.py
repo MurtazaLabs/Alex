@@ -16,6 +16,7 @@ from forex_ai_agent.agent import director as _director_models  # noqa: F401 — 
 from forex_ai_agent.autonomy.director_schedule import (
     DONE,
     DUE,
+    ERROR,
     SKIPPED,
     TRIGGERS,
     UNAVAILABLE,
@@ -28,6 +29,7 @@ from forex_ai_agent.autonomy.director_schedule import (
     resolve_permission_level,
 )
 from forex_ai_agent.data.models.governance import ActivityEvent
+from forex_ai_agent.data.models.knowledge import Document
 from forex_ai_agent.data.models.user import User
 
 NOW = datetime(2026, 11, 4, 10, 0, 0)  # Wednesday, inside London/NY union
@@ -44,6 +46,7 @@ def _context(**over) -> DirectorContext:
         "queue_pending": 0,
         "paper_trades_since_experiment": 0,
         "eligible_strategies": 0,
+        "queued_documents": 0,
         "paper_pairs": ["XAU/USD"],
         "paper_signal_bridge": True,
     }
@@ -61,8 +64,35 @@ def test_every_trigger_has_an_explicit_reason():
     for decision in decisions:
         assert decision.reason.strip(), decision.key
         assert decision.status in {DUE, WAITING, SKIPPED, UNAVAILABLE}
-    assert _by_key(decisions)["document_ingestion"].status == UNAVAILABLE
-    assert "S5" in _by_key(decisions)["document_ingestion"].reason
+    assert _by_key(decisions)["document_ingestion"].status == WAITING
+    assert "no queued documents" in _by_key(decisions)["document_ingestion"].reason
+    assert _by_key(decisions)["backup"].status == DUE
+
+
+def test_document_ingestion_is_due_only_when_documents_are_queued():
+    waiting = _by_key(evaluate(_context(queued_documents=0)))["document_ingestion"]
+    assert waiting.status == WAITING
+
+    due = _by_key(evaluate(_context(queued_documents=3)))["document_ingestion"]
+    assert due.status == DUE
+    assert "3 queued" in due.reason
+
+
+def test_backup_runs_daily_and_is_not_blocked_by_the_kill_switch():
+    fresh = _by_key(evaluate(_context()))["backup"]
+    assert fresh.status == DUE
+
+    recent = _by_key(
+        evaluate(
+            _context(last_done={"backup": NOW - timedelta(hours=1)})
+        )
+    )["backup"]
+    assert recent.status == WAITING
+
+    tripped = _by_key(
+        evaluate(_context(tripped=True, governor_state="HALTED"))
+    )["backup"]
+    assert tripped.status == DUE  # read-only: no trading action is executed
 
 
 def test_paper_trade_needs_session_evidence_and_provider():
@@ -184,6 +214,10 @@ async def test_tick_executes_injected_actions_and_audits_reasons(session_factory
         calls.append("decay")
         return []
 
+    async def backup():
+        calls.append("backup")
+        return {"filename": "fake-backup.zip", "size_bytes": 1}
+
     from forex_ai_agent.instruments.registry import ensure_default_instruments
 
     async with session_factory() as session:
@@ -199,6 +233,7 @@ async def test_tick_executes_injected_actions_and_audits_reasons(session_factory
         research_runner=research,
         experiment_enqueuer=enqueue,
         decay_provider=decay,
+        backup_runner=backup,
     )
     result = await scheduler.tick(execute=True)
 
@@ -206,8 +241,9 @@ async def test_tick_executes_injected_actions_and_audits_reasons(session_factory
     assert decisions["paper_trade"]["status"] == DONE
     assert decisions["experiment_enqueue"]["status"] == DONE
     assert decisions["research_cycle"]["status"] == DONE
+    assert decisions["backup"]["status"] == DONE
     assert decisions["paper_trade"]["reason"]
-    assert {"signal", "paper", "research", "decay"} <= set(calls)
+    assert {"signal", "paper", "research", "decay", "backup"} <= set(calls)
     assert any(call.startswith("enqueue:") for call in calls)
 
     async with session_factory() as session:
@@ -258,6 +294,10 @@ async def test_tripped_kill_switch_never_executes_a_mutating_action(session_fact
     async def decay():
         return []
 
+    async def backup():
+        calls.append("backup")
+        return {"filename": "fake-backup.zip", "size_bytes": 1}
+
     scheduler = DirectorScheduler(
         permission_level=4,
         governor={
@@ -272,6 +312,7 @@ async def test_tripped_kill_switch_never_executes_a_mutating_action(session_fact
         research_runner=research,
         experiment_enqueuer=enqueue,
         decay_provider=decay,
+        backup_runner=backup,
     )
     result = await scheduler.tick(execute=True)
     decisions = {d["key"]: d for d in result["decisions"]}
@@ -283,6 +324,7 @@ async def test_tripped_kill_switch_never_executes_a_mutating_action(session_fact
     assert "paper" not in calls
     assert "research" not in calls
     assert "enqueue" not in calls
+    assert "backup" in calls  # read-only housekeeping still runs
 
     async with session_factory() as session:
         rows = list(
@@ -490,3 +532,119 @@ async def test_tick_releases_its_lease_for_the_next_process(session_factory):
         now=NOW,
         session_factory=session_factory,
     )
+
+
+# ---------------------------------------------------------------------------
+# S5 triggers: document ingestion + backup
+# ---------------------------------------------------------------------------
+
+
+def _scheduler(session_factory, **over) -> DirectorScheduler:
+    options = {
+        "permission_level": 4,
+        "governor": {"state": "ARMED", "tripped": False},
+        "session_factory": session_factory,
+        "now": NOW,
+    }
+    options.update(over)
+    return DirectorScheduler(**options)
+
+
+@pytest.mark.asyncio
+async def test_document_trigger_executes_the_worker_and_marks_proposals_only(
+    session_factory,
+):
+    calls: list[str] = []
+
+    async def ingest():
+        calls.append("ingest")
+        return {
+            "processed": True,
+            "status": "indexed",
+            "filename": "gold.md",
+            "chunks": 2,
+            "proposals": 1,
+            "reason": "indexed 2 chunk(s) and proposed 1 action(s)",
+        }
+
+    scheduler = _scheduler(session_factory, document_runner=ingest)
+    context = _context(queued_documents=1)
+    decision = _by_key(evaluate(context))["document_ingestion"]
+    assert decision.status == DUE
+
+    outcome = await scheduler._execute(decision, context)
+    assert outcome.status == DONE
+    assert "2 chunk(s)" in outcome.reason
+    assert outcome.payload["proposal_only"] is True
+    assert calls == ["ingest"]
+
+
+@pytest.mark.asyncio
+async def test_document_trigger_skips_an_empty_queue_and_reports_failures(
+    session_factory,
+):
+    async def empty():
+        return {"processed": False, "reason": "no queued documents"}
+
+    skipped = await _scheduler(session_factory, document_runner=empty)._execute(
+        _by_key(evaluate(_context(queued_documents=1)))["document_ingestion"],
+        _context(queued_documents=1),
+    )
+    assert skipped.status == SKIPPED
+    assert "no queued" in skipped.reason
+
+    async def failed():
+        return {
+            "processed": True,
+            "status": "failed",
+            "reason": "ExtractionError: scanned",
+        }
+
+    errored = await _scheduler(
+        session_factory, document_runner=failed
+    )._execute(
+        _by_key(evaluate(_context(queued_documents=1)))["document_ingestion"],
+        _context(queued_documents=1),
+    )
+    assert errored.status == ERROR
+    assert "scanned" in errored.reason
+
+
+@pytest.mark.asyncio
+async def test_backup_trigger_executes_the_injected_runner(session_factory):
+    async def backup():
+        return {"filename": "alex-backup-test.zip", "size_bytes": 42}
+
+    scheduler = _scheduler(session_factory, backup_runner=backup)
+    decision = _by_key(evaluate(_context()))["backup"]
+    assert decision.status == DUE
+
+    outcome = await scheduler._execute(decision, _context())
+    assert outcome.status == DONE
+    assert "alex-backup-test.zip" in outcome.reason
+    assert "42 bytes" in outcome.reason
+
+
+@pytest.mark.asyncio
+async def test_snapshot_counts_queued_documents_and_exposes_the_trigger(
+    session_factory,
+):
+    async with session_factory() as session:
+        session.add(
+            Document(
+                sha256="a" * 64,
+                filename="gold.md",
+                extension=".md",
+                mime_type="text/markdown",
+                size_bytes=10,
+                stored_path="files/" + "a" * 64 + ".md",
+                status="queued",
+            )
+        )
+        await session.commit()
+
+    snapshot = await _scheduler(session_factory).snapshot()
+    assert snapshot["queued_documents"] == 1
+    decision = {d["key"]: d for d in snapshot["triggers"]}["document_ingestion"]
+    assert decision["status"] == DUE
+    assert "queued document" in decision["reason"]

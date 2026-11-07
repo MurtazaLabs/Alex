@@ -1,5 +1,38 @@
 """SQLAlchemy ORM models (see docs/Forex docmentation/DATABASE_SCHEMA.md)."""
+from .agent import AgentExperiment, ConversationMessage, ConversationThread
+from .autonomy import StrategyProbation
 from .base import Base, JSONType, TimestampMixin, UUIDPkMixin
+from .capital import CapitalPolicyVersion
+from .enums import (
+    ConceptResearchStatus,
+    Direction,
+    ExecutionType,
+    ExitReason,
+    ExperimentType,
+    HypothesisStatus,
+    OrderSide,
+    OrderStatus,
+    OrderType,
+    PaperTradeStatus,
+    ResearchRecommendation,
+    ResearchTaskStatus,
+    SignalStatus,
+    SourceType,
+    StrategyApprovalStatus,
+    TradeStatus,
+    TradingSession,
+)
+from .governance import ActivityEvent, DirectorLock, PermissionAudit
+from .instrument import VALIDATION_STATES, Instrument
+from .knowledge import (
+    ACTION_STATUSES,
+    ACTION_TYPES,
+    DOCUMENT_SOURCES,
+    DOCUMENT_STATUSES,
+    Document,
+    DocumentAction,
+    DocumentChunk,
+)
 from .market import MarketData, Pair, Tick
 from .research import (
     Backtest,
@@ -12,32 +45,8 @@ from .research import (
 )
 from .signals import Signal, Strategy
 from .system import AgentMemory, EventRecord
-from .trading import Position, PaperTrade, Trade, UUID4
-from .autonomy import StrategyProbation
+from .trading import UUID4, PaperTrade, Position, Trade
 from .user import User, UserPreferences, Watchlist
-from .agent import AgentExperiment, ConversationThread, ConversationMessage
-from .governance import ActivityEvent, DirectorLock, PermissionAudit
-from .capital import CapitalPolicyVersion
-from .instrument import Instrument, VALIDATION_STATES
-from .enums import (
-    SignalStatus,
-    Direction,
-    StrategyApprovalStatus,
-    ResearchTaskStatus,
-    ResearchRecommendation,
-    ConceptResearchStatus,
-    SourceType,
-    HypothesisStatus,
-    ExperimentType,
-    PaperTradeStatus,
-    ExitReason,
-    TradeStatus,
-    ExecutionType,
-    TradingSession,
-    OrderType,
-    OrderSide,
-    OrderStatus,
-)
 
 __all__ = [
     "Base",
@@ -74,6 +83,13 @@ __all__ = [
     "ActivityEvent",
     "DirectorLock",
     "CapitalPolicyVersion",
+    "Document",
+    "DocumentChunk",
+    "DocumentAction",
+    "DOCUMENT_STATUSES",
+    "DOCUMENT_SOURCES",
+    "ACTION_TYPES",
+    "ACTION_STATUSES",
     # Enums
     "SignalStatus",
     "Direction",

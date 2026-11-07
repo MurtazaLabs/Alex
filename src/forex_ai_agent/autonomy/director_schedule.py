@@ -22,6 +22,7 @@ the last-run timestamp.
 
 from __future__ import annotations
 
+import asyncio
 import logging
 from dataclasses import dataclass, field
 from datetime import datetime, timedelta
@@ -164,8 +165,6 @@ TRIGGERS: tuple[TriggerSpec, ...] = (
         min_permission=PermissionLevel.ASSIST,
         interval_seconds=0,
         mutating=True,
-        available=False,
-        unavailable_reason="document pipeline lands in S5 (Documents + memory)",
     ),
     TriggerSpec(
         key=T_BACKUP,
@@ -174,8 +173,6 @@ TRIGGERS: tuple[TriggerSpec, ...] = (
         min_permission=PermissionLevel.OBSERVE,
         interval_seconds=24 * 3600,
         mutating=False,
-        available=False,
-        unavailable_reason="backup pipeline lands in S5 (Documents + memory)",
     ),
 )
 
@@ -197,6 +194,7 @@ class DirectorContext:
     queue_pending: int = 0
     paper_trades_since_experiment: int = 0
     eligible_strategies: int = 0
+    queued_documents: int = 0
     paper_pairs: List[str] = field(default_factory=list)
     paper_signal_bridge: bool = False
     last_done: Dict[str, datetime] = field(default_factory=dict)
@@ -398,6 +396,18 @@ def evaluate(context: DirectorContext) -> List[DirectorDecision]:
                 decisions.append(decision(WAITING, "daily decay review already ran"))
                 continue
             due_reason = "daily signal-decay review"
+
+        elif spec.key == T_DOCUMENT_INGESTION:
+            if context.queued_documents <= 0:
+                decisions.append(decision(WAITING, "no queued documents"))
+                continue
+            due_reason = f"{context.queued_documents} queued document(s)"
+
+        elif spec.key == T_BACKUP:
+            if last_done is not None and _seconds(last_done, now) < spec.interval_seconds:
+                decisions.append(decision(WAITING, "daily backup already ran"))
+                continue
+            due_reason = "daily backup cadence"
 
         else:  # pragma: no cover - a new trigger must add its gate above
             decisions.append(decision(UNAVAILABLE, "trigger has no policy gate"))
@@ -619,6 +629,7 @@ async def load_context(
     queue_pending = 0
     trades_since = 0
     eligible = 0
+    queued_documents = 0
     paper_pairs: List[str] = []
 
     try:
@@ -673,6 +684,20 @@ async def load_context(
                 .scalars()
                 .all()
             )
+
+            from ..data.models.knowledge import Document
+
+            queued_documents = len(
+                (
+                    await session.execute(
+                        select(Document).where(
+                            Document.status.in_(("queued", "parsing"))
+                        )
+                    )
+                )
+                .scalars()
+                .all()
+            )
     except Exception as exc:  # noqa: BLE001 — schedule must render, not crash
         logger.warning("director_context_load_failed: %s: %s", type(exc).__name__, exc)
 
@@ -695,6 +720,7 @@ async def load_context(
         queue_pending=queue_pending,
         paper_trades_since_experiment=trades_since,
         eligible_strategies=eligible,
+        queued_documents=queued_documents,
         paper_pairs=paper_pairs,
         paper_signal_bridge=bool(paper_pairs),
         last_done=last_done,
@@ -712,6 +738,8 @@ ResearchRunner = Callable[[], Awaitable[Dict[str, Any]]]
 ExperimentEnqueuer = Callable[[str], Awaitable[Dict[str, Any]]]
 ComparisonRunner = Callable[[], Awaitable[Dict[str, Any]]]
 DecayProvider = Callable[[], Awaitable[List[Dict[str, Any]]]]
+DocumentRunner = Callable[[], Awaitable[Dict[str, Any]]]
+BackupRunner = Callable[[], Awaitable[Dict[str, Any]]]
 
 
 class DirectorScheduler:
@@ -731,6 +759,8 @@ class DirectorScheduler:
         experiment_enqueuer: Optional[ExperimentEnqueuer] = None,
         comparison_runner: Optional[ComparisonRunner] = None,
         decay_provider: Optional[DecayProvider] = None,
+        document_runner: Optional[DocumentRunner] = None,
+        backup_runner: Optional[BackupRunner] = None,
         permission_provider: Optional[
             Callable[[], Awaitable[int]]
         ] = None,
@@ -761,6 +791,8 @@ class DirectorScheduler:
         self.experiment_enqueuer = experiment_enqueuer
         self.comparison_runner = comparison_runner
         self.decay_provider = decay_provider
+        self.document_runner = document_runner
+        self.backup_runner = backup_runner
         self.lock_owner = lock_owner
         self.lock_ttl_seconds = max(1, int(lock_ttl_seconds))
         self._lock = False
@@ -815,6 +847,7 @@ class DirectorScheduler:
             "queue_pending": context.queue_pending,
             "paper_trades_since_experiment": context.paper_trades_since_experiment,
             "eligible_strategies": context.eligible_strategies,
+            "queued_documents": context.queued_documents,
             "triggers": [d.to_dict() for d in decisions],
         }
 
@@ -969,6 +1002,10 @@ class DirectorScheduler:
                 return await self._self_audit(context)
             if decision.key == T_SIGNAL_DECAY:
                 return await self._signal_decay()
+            if decision.key == T_DOCUMENT_INGESTION:
+                return await self._ingest_document()
+            if decision.key == T_BACKUP:
+                return await self._run_backup()
             return ActionOutcome(SKIPPED, "no executor is registered for this trigger")
         except Exception as exc:  # noqa: BLE001 — one trigger must not kill the tick
             logger.warning(
@@ -1165,6 +1202,53 @@ class DirectorScheduler:
             DONE,
             f"flagged {len(flags)} strategy signal-decay candidate(s): {names}",
             {"flags": flags, "human_review_required": True},
+        )
+
+    async def _ingest_document(self) -> ActionOutcome:
+        """Parse one queued document; proposals only, never execution."""
+        if self.document_runner is not None:
+            result = await self.document_runner()
+        else:
+            from ..knowledge.ingestion import DocumentIngestionAgent
+
+            result = await DocumentIngestionAgent(
+                session_factory=self.session_factory
+            ).run_once()
+        if not result.get("processed"):
+            return ActionOutcome(
+                SKIPPED,
+                str(result.get("reason") or "no queued documents"),
+                {"result": result},
+            )
+        if str(result.get("status") or "").lower() == "failed":
+            return ActionOutcome(
+                ERROR,
+                str(result.get("reason") or "document ingestion failed"),
+                {"result": result},
+            )
+        return ActionOutcome(
+            DONE,
+            str(
+                result.get("reason")
+                or f"indexed document {result.get('filename') or ''}".strip()
+            ),
+            {"result": result, "proposal_only": True},
+        )
+
+    async def _run_backup(self) -> ActionOutcome:
+        """Daily zip of DB + vault + knowledge store."""
+        if self.backup_runner is not None:
+            result = await self.backup_runner()
+        else:
+            from ..knowledge.backup import create_backup_from_settings
+
+            result = await asyncio.to_thread(create_backup_from_settings)
+        filename = str(result.get("filename") or result.get("path") or "backup")
+        size = int(result.get("size_bytes") or 0)
+        return ActionOutcome(
+            DONE,
+            f"backup {filename} written ({size} bytes)",
+            {"result": result},
         )
 
 

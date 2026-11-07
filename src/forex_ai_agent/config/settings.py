@@ -77,6 +77,24 @@ class Settings(BaseSettings):
     # weekend; also refreshes the process-wide governor from the terminal.
     paper_lifecycle_tick_seconds: int = Field(default=300, ge=30)
 
+    # S5 documents + memory.  Runtime files live outside any web root; the
+    # defaults are ignored by git (``/data/``).
+    knowledge_dir: str = Field(default="data/knowledge")
+    knowledge_max_upload_mb: int = Field(default=25, ge=1, le=200)
+    # auto -> sentence-transformers, then fastembed, then deterministic
+    # hashing.  The resolved backend is reported by the API so retrieval is
+    # never silently mislabelled as semantic.
+    knowledge_embedding_backend: str = Field(default="auto")
+    knowledge_embedding_model: str = Field(default="all-MiniLM-L6-v2")
+    knowledge_chunk_tokens: int = Field(default=800, ge=100, le=4000)
+    knowledge_chunk_overlap: int = Field(default=100, ge=0, le=1000)
+    # Parse inline after upload; when false the director's document trigger
+    # drains the queue.  Either way every step is persisted for restart.
+    knowledge_inline_ingest: bool = Field(default=True)
+    obsidian_vault_dir: str = Field(default="data/obsidian_vault")
+    backup_dir: str = Field(default="data/backups")
+    backup_retention_days: int = Field(default=30, ge=1, le=3650)
+
     # News filtering
     news_filter_enabled: bool = Field(default=True)
 

@@ -201,13 +201,16 @@ def test_instruments_has_staged_enablement_but_no_live_promotion() -> None:
     assert "live_approved is not reachable here" in instruments
 
 
-def test_knowledge_shell_does_not_fake_uploads() -> None:
+def test_knowledge_page_uses_real_s5_endpoints() -> None:
     knowledge = _load("knowledge")
     assert "S5" in knowledge
-    assert "Upload arrives in S5" in knowledge
+    assert "API.upload('/alex/knowledge/documents'" in knowledge
+    assert "API.get('/alex/knowledge/documents')" in knowledge
+    assert "API.post('/alex/knowledge/search'" in knowledge
+    assert "API.post('/alex/knowledge/vault/sync" in knowledge
+    assert "untrusted" in knowledge.lower()
+    assert "Upload arrives in S5" not in knowledge
     assert "API.get('/alex/capabilities')" in knowledge
-    assert "API.post('/alex/agent/knowledge/search'" in knowledge
-    assert "/knowledge/documents" not in knowledge
 
 
 # ---------------------------------------------------------------------------
