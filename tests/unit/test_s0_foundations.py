@@ -122,7 +122,10 @@ async def test_seed_default_instruments_is_idempotent_and_gold_is_not_live(
     assert gold.risk_cap_pct == Decimal("0.25")
     assert gold.cluster == "USD"
     assert gold.contract_size == Decimal("100")
-    assert gold.pip_size == Decimal("0.01")
+    # S1 correction (live broker read): XAUUSDm digits=3, point=0.001.
+    assert gold.digits == 3
+    assert gold.pip_size == Decimal("0.001")
+    assert gold.spec_version == 2
     assert gold.weekend_flatten is True
     assert gold.news_blackout["minutes_before"] == 15
 

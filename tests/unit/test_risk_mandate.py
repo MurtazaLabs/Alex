@@ -48,6 +48,7 @@ from forex_ai_agent.execution.policy import (
     INTENT_REFUSED_DAILY_LOSS,
     INTENT_REFUSED_DRAWDOWN,
     INTENT_REFUSED_RISK_BUDGET,
+    INTENT_REFUSED_UNTRADEABLE,
     INTENT_REFUSED_UNVERIFIED_RISK,
     INTENT_REFUSED_WEEKLY_LOSS,
     INTENT_VALID,
@@ -123,19 +124,33 @@ class TestPolicyBoundaries:
         return p
 
     def test_budget_exactly_min_lot_is_valid(self):
-        # equity 800: 0.25% = $2.00 budget; 20-pip SL needs $2.00 -> raw
-        # is exactly 0.01 -> the boundary case that must PASS.
-        p = self._policy(800.0)
+        # S2 tier 1 starts at $1,600 (0.15% => $2.40 budget). A 20-pip SL
+        # needs $2.00 for the minimum lot, so this boundary must PASS.
+        p = self._policy(1600.0)
         intent = _intent(p)
         assert intent.status == INTENT_VALID
         assert intent.volume == pytest.approx(0.01)
-        assert intent.risk_usd == pytest.approx(2.00, abs=0.01)
+        # risk_usd is the *budget* (equity x tier pct); the actual risk of the
+        # min lot is planned_risk_usd.  Keeping both fields distinct is what
+        # lets the aggregate cap use real risk, not the allocation ceiling.
+        assert intent.risk_usd == pytest.approx(2.40, abs=0.01)
+        assert intent.planned_risk_usd == pytest.approx(2.00, abs=0.01)
 
     def test_budget_just_below_min_lot_refuses(self):
-        p = self._policy(799.0)
-        intent = _intent(p)
+        # Same tier: a 25-pip SL needs $2.50 for the minimum lot, which is
+        # above the $2.40 budget -> refuse, never round the lot up.
+        p = self._policy(1600.0)
+        intent = _intent(p, sl=1.0975, tp=1.1055)
         assert intent.status == INTENT_REFUSED_RISK_BUDGET
         assert intent.volume == 0.0
+
+    def test_below_minimum_capital_refuses_instead_of_legacy_fx_sizing(self):
+        # Below $1,600 the capital policy has no live tier.  The old policy
+        # would have sized FX anyway; this must fail closed.
+        p = self._policy(1000.0)
+        intent = _intent(p)
+        assert intent.status == INTENT_REFUSED_UNTRADEABLE
+        assert p.capital_snapshot()["status"] == "no_live"
 
     def test_aggregate_boundary_pass_and_refuse(self):
         # 0.75% of $10000 = $75 limit; projection = open + $25 budget

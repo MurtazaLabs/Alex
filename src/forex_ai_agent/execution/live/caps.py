@@ -81,6 +81,10 @@ class LiveCaps:
     max_aggregate_stop_risk_pct: float = (
         ACTIVE_MANDATE.max_aggregate_stop_risk_pct
     )
+    #: Direction-blind USD-cluster stop risk ceiling (plan D7: 0.50%).
+    max_cluster_stop_risk_pct: float = 0.50
+    #: Minutes before Friday 21:00 UTC that gold must be flat.
+    weekend_flatten_minutes: int = 45
     #: Daily loss ceiling as % of the day's starting equity (auto-halt).
     max_daily_loss_pct: float = ACTIVE_MANDATE.max_daily_loss_pct
     #: Weekly loss ceiling as % of the week's starting equity (auto-halt).
@@ -106,6 +110,8 @@ class LiveCaps:
             "max_concurrent_positions": self.max_concurrent_positions,
             "max_risk_per_trade_pct": self.max_risk_per_trade_pct,
             "max_aggregate_stop_risk_pct": self.max_aggregate_stop_risk_pct,
+            "max_cluster_stop_risk_pct": self.max_cluster_stop_risk_pct,
+            "weekend_flatten_minutes": self.weekend_flatten_minutes,
             "max_daily_loss_pct": self.max_daily_loss_pct,
             "max_weekly_loss_pct": self.max_weekly_loss_pct,
             "max_drawdown_pct": self.max_drawdown_pct,

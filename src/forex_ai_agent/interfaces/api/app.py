@@ -11,31 +11,35 @@ from __future__ import annotations
 import asyncio
 import json
 import logging
+import os
 from contextlib import asynccontextmanager
 from pathlib import Path
+from uuid import uuid4
 
 from fastapi import FastAPI, WebSocket, WebSocketDisconnect
 from fastapi.staticfiles import StaticFiles
 from slowapi import Limiter, _rate_limit_exceeded_handler
-from slowapi.util import get_remote_address
 from slowapi.errors import RateLimitExceeded
+from slowapi.util import get_remote_address
 
 from forex_ai_agent import __version__ as _version
+
 from ...config import configure_logging, get_settings
 from ...config.logging import get_logger
 from ...core.event_bus import EventBus, create_event_bus
 from ...data.database import dispose_engine, init_db
 from .routes import (
+    auth_router,
+    execution_router,
+    foundations_router,
     health_router,
+    instruments_router,
     pairs_router,
     users_router,
     watchlist_router,
-    auth_router,
-    execution_router,
-    instruments_router,
-    foundations_router,
 )
 from .routes.alex import router as alex_router
+from .routes.knowledge import router as knowledge_router
 
 logger = get_logger(__name__)
 
@@ -106,6 +110,16 @@ def create_app(settings=None, event_bus: EventBus = None) -> FastAPI:
             except Exception as exc:  # noqa: BLE001 — must not block startup
                 logger.warning("instrument_seed_error", error=str(exc))
 
+        # S4: one OPEN paper trade per pair.  ``create_all`` adds the index to
+        # a fresh database; existing ledgers need the explicit idempotent DDL.
+        if not app_settings.is_test:
+            try:
+                from ...autonomy.paper_bridge import ensure_open_trade_index
+
+                await ensure_open_trade_index()
+            except Exception as exc:  # noqa: BLE001 — the bridge refuses duplicates
+                logger.warning("paper_trade_index_error", error=str(exc))
+
         # Background probation accrual: periodically replay active probations
         # over freshly closed bars (idempotent via watermark) so candidates
         # work toward their trade quota without any human action.
@@ -157,6 +171,116 @@ def create_app(settings=None, event_bus: EventBus = None) -> FastAPI:
                 except Exception as exc:  # noqa: BLE001 — the loop must survive
                     logger.warning("probation_monitor_loop_error", error=str(exc))
 
+        # S4: optional autonomy-director tick.  Disabled by default and
+        # deliberately capped at EXECUTION (3): even if the environment
+        # ceiling is 4, the director never receives live authority.  The
+        # scheduler still honors the kill switch and every permission floor.
+        director_level = min(int(app_settings.max_permission_level), 3)
+        director_bridge = None
+        if (
+            not app_settings.is_test
+            and app_settings.director_enabled
+            and director_level >= 1
+        ):
+            from ...autonomy.paper_bridge import PaperTradingBridge
+
+            # One instance for the process lifetime so the signal generators
+            # keep their per-symbol cooldown state between ticks.
+            director_bridge = PaperTradingBridge()
+            _app.state.paper_bridge = director_bridge
+
+        async def _director_loop(interval_s: float) -> None:
+            from ...autonomy.director_schedule import (
+                DIRECTOR_LOCK_TTL_SECONDS,
+                DirectorScheduler,
+                resolve_permission_level,
+            )
+            from ...data.database import get_session_factory
+            from .routes.execution import governor_snapshot
+
+            lock_owner = f"api:{os.getpid()}:{uuid4().hex}"
+
+            async def _permission() -> int:
+                # Fresh read every tick: a human downgrade takes effect
+                # immediately, and the result is capped at EXECUTION(3).
+                return await resolve_permission_level(
+                    ceiling=director_level,
+                    session_factory=get_session_factory(),
+                )
+
+            while True:
+                try:
+                    scheduler = DirectorScheduler(
+                        permission_level=director_level,
+                        permission_ceiling=director_level,
+                        permission_provider=_permission,
+                        lock_owner=lock_owner,
+                        lock_ttl_seconds=DIRECTOR_LOCK_TTL_SECONDS,
+                        governor=governor_snapshot(),
+                        signal_provider=director_bridge,
+                        paper_executor=director_bridge.execute,
+                    )
+                    result = await scheduler.tick(execute=True)
+                    done = [
+                        d for d in result.get("decisions", [])
+                        if d.get("status") == "DONE"
+                    ]
+                    logger.info(
+                        "director_tick",
+                        actions=len(done),
+                        triggers=[d.get("key") for d in done],
+                        permission=result.get("permission_level"),
+                    )
+                except asyncio.CancelledError:
+                    raise
+                except Exception as exc:  # noqa: BLE001 — the loop must survive
+                    logger.warning("director_loop_error", error=str(exc))
+                await asyncio.sleep(interval_s)
+
+        async def _lifecycle_loop(interval_s: float) -> None:
+            """Close touched paper trades and sync the terminal account.
+
+            Deliberately independent of the director's signal cadence and of
+            session hours: an open trade still needs its SL/TP evaluated and
+            a Friday gold position still needs flattening when the market is
+            otherwise closed.  Account sync keeps the process-wide governor's
+            dollar breakers on the real demo equity.
+            """
+            while True:
+                if director_bridge is not None:
+                    try:
+                        closed = await director_bridge.refresh()
+                        if closed:
+                            logger.info(
+                                "paper_lifecycle_closed", count=len(closed)
+                            )
+                    except asyncio.CancelledError:
+                        raise
+                    except Exception as exc:  # noqa: BLE001
+                        logger.warning(
+                            "paper_lifecycle_error", error=str(exc)
+                        )
+                try:
+                    from .account_sync import sync_broker_account
+
+                    await sync_broker_account(app_settings)
+                except asyncio.CancelledError:
+                    raise
+                except Exception as exc:  # noqa: BLE001
+                    logger.warning("account_sync_error", error=str(exc))
+                await asyncio.sleep(interval_s)
+
+        if director_bridge is not None:
+            _app.state.director_task = asyncio.create_task(
+                _director_loop(float(app_settings.director_tick_seconds))
+            )
+        if not app_settings.is_test:
+            _app.state.lifecycle_task = asyncio.create_task(
+                _lifecycle_loop(
+                    float(app_settings.paper_lifecycle_tick_seconds)
+                )
+            )
+
         if not app_settings.is_test:
             _app.state.probation_task = asyncio.create_task(_probation_loop())
             try:
@@ -192,9 +316,21 @@ def create_app(settings=None, event_bus: EventBus = None) -> FastAPI:
         monitor_task = getattr(_app.state, "monitor_task", None)
         if monitor_task is not None:
             monitor_task.cancel()
+        director_task = getattr(_app.state, "director_task", None)
+        if director_task is not None:
+            director_task.cancel()
+        lifecycle_task = getattr(_app.state, "lifecycle_task", None)
+        if lifecycle_task is not None:
+            lifecycle_task.cancel()
         accrual = getattr(_app.state, "accrual", None)
         if accrual is not None:
             await accrual.stop()
+        try:
+            from .account_sync import close_broker_adapter
+
+            await asyncio.to_thread(close_broker_adapter)
+        except Exception:  # noqa: BLE001 — shutdown is best effort
+            pass
         await bus.close()
         await dispose_engine()
         logger.info("application_stopped")
@@ -222,6 +358,7 @@ def create_app(settings=None, event_bus: EventBus = None) -> FastAPI:
     app.include_router(execution_router, prefix=api_prefix)
     app.include_router(instruments_router, prefix=api_prefix)
     app.include_router(foundations_router, prefix=api_prefix)
+    app.include_router(knowledge_router, prefix=api_prefix)
 
     # Service overview (the mount below owns "/" for the SPA).
     @app.get("/api")

@@ -29,10 +29,11 @@ no retries, no second vehicle.
 from __future__ import annotations
 
 import json
-from dataclasses import dataclass
+import logging
+from dataclasses import dataclass, field
 from datetime import datetime, timedelta
 from pathlib import Path
-from typing import Any, Dict, List, Optional, Tuple, Union
+from typing import Any, Dict, Iterable, List, Optional, Tuple, Union
 from uuid import uuid4
 
 import numpy as np
@@ -41,7 +42,12 @@ import pandas as pd
 from .caps import DEFAULT_LIVE_CAPS, LiveCaps
 from .risk_state import BaselineSnapshot, RiskBaselineStore
 from .signoff import SCOPE_WINDOW, SignoffStore
-from .tracker import PositionTracker, stop_risk_usd, sync_account_into
+from .tracker import (
+    PositionTracker,
+    cluster_risk_usd,
+    stop_risk_usd,
+    sync_account_into,
+)
 from .transmitter import TRANSMIT_CRITICAL, LiveTransmitter
 from .window import (
     DEFAULT_DRILL_DIR,
@@ -53,9 +59,18 @@ from .window import (
 )
 from ..policy import INTENT_VALID, OrderIntent
 from ...backtest.engine import BarData
+from ...config import get_settings
 from ...strategy.spec import parse_spec
 from ...strategy.versioning import spec_hash
 from ...autonomy.validator import SpecSignalGenerator
+from ...instruments.flatten import flatten_positions
+from ...instruments.guards import (
+    check_flatten,
+    check_news,
+    check_spread,
+    entry_allowed,
+)
+from ...instruments.spec import instrument_spec_for
 from ...utils.math_helpers import pip_size_for_symbol, pip_value_per_lot
 
 __all__ = [
@@ -66,6 +81,18 @@ __all__ = [
 _WARMUP_BARS = 51
 _LOOKBACK_BARS = 201
 _BARS_TO_FETCH = 800
+
+logger = logging.getLogger(__name__)
+
+
+@dataclass(frozen=True)
+class _InstrumentGuardResult:
+    """Outcome of the deterministic instrument gate for one live cycle."""
+
+    ok: bool
+    reason: str = ""
+    detail: Dict[str, Any] = field(default_factory=dict)
+    flattened: bool = False
 
 
 def _ema(data: np.ndarray, period: int) -> float:
@@ -178,6 +205,11 @@ def intent_from_record(record: Dict[str, Any]) -> OrderIntent:
         comment=str(record.get("comment", "")),
         status=str(record.get("status", INTENT_VALID)),
         refusal_reason=str(record.get("refusal_reason", "")),
+        sl_distance_price=float(record.get("sl_distance_price", 0.0)),
+        planned_risk_usd=float(record.get("planned_risk_usd", 0.0)),
+        cluster=str(record.get("cluster", "")),
+        instrument_spec_version=int(record.get("instrument_spec_version", 0)),
+        risk_inputs=dict(record.get("risk_inputs") or {}),
     )
 
 
@@ -237,6 +269,7 @@ class LiveWindowRunner:
         self.approvals_path = self.state_dir / "approvals.jsonl"
         self.transmissions_path = self.state_dir / "transmissions.jsonl"
         self._generator: Optional[SpecSignalGenerator] = None
+        self._news_cache: Optional[Tuple[datetime, List[Any]]] = None
 
     # ------------------------------------------------------------------
     # Gates
@@ -326,6 +359,140 @@ class LiveWindowRunner:
                 })
         return self.risk_store.snapshot().active_trips()
 
+    # ------------------------------------------------------------------
+    # Instrument guard (flatten / spread / news / sessions)
+    # ------------------------------------------------------------------
+
+    def _spread_price(self) -> Optional[float]:
+        """Live spread in price terms, or ``None`` when it cannot be verified.
+
+        A live entry without a verified spread is not allowed.  The broker
+        adapter's ``symbol_spec`` reports MT5's spread in points, so it is
+        converted with that symbol's own point size (0.00001 for EUR/USD,
+        0.001 for XAU/USD).
+        """
+        getter = getattr(self.adapter, "spread_price", None)
+        if callable(getter):
+            try:
+                value = getter(self.pair)
+                if value is not None:
+                    return abs(float(value))
+            except Exception:  # noqa: BLE001 - fall through to symbol_spec
+                pass
+        try:
+            broker_spec = self.adapter.symbol_spec(self.pair)
+        except Exception:  # noqa: BLE001 - unknown spread must fail closed
+            return None
+        try:
+            points = float(getattr(broker_spec, "spread", 0.0) or 0.0)
+            point = float(getattr(broker_spec, "point", 0.0) or 0.0)
+        except (TypeError, ValueError):
+            return None
+        if point <= 0.0:
+            return None
+        return abs(points) * point
+
+    async def _news_events(self, now: datetime) -> List[Any]:
+        """Calendar events around ``now``; empty when news is disabled/down."""
+        if not bool(getattr(get_settings(), "news_filter_enabled", True)):
+            return []
+        cached = self._news_cache
+        if cached is not None and (now - cached[0]).total_seconds() < 300:
+            return list(cached[1])
+        try:
+            from ...news.providers import get_news_provider
+
+            provider = get_news_provider()
+            events = await provider.fetch_events(
+                now - timedelta(hours=1), now + timedelta(hours=1)
+            )
+        except Exception as exc:  # noqa: BLE001 - logged, then no extra block
+            logger.warning(
+                "window_runner_news_unavailable: %s: %s",
+                type(exc).__name__,
+                exc,
+            )
+            events = []
+        self._news_cache = (now, list(events))
+        return list(events)
+
+    async def _instrument_guard(
+        self, now: datetime
+    ) -> _InstrumentGuardResult:
+        """Deterministic gold/FX instrument gate, run before any signal.
+
+        * A due weekend flatten closes every matching position through the
+          broker's double-gated ``close_position`` path and blocks the cycle
+          even when the book is already flat.
+        * The spread must be verified and inside the instrument ceiling; an
+          unknown spread fails closed.
+        * High-impact news inside the per-instrument blackout blocks entries.
+        * Sessions and the pre-weekend buffer are re-checked by the combined
+          guard, including instrument-specific session labels.
+        """
+        spec = instrument_spec_for(self.pair)
+        if spec is None:
+            return _InstrumentGuardResult(
+                False, f"no instrument spec for {self.pair}"
+            )
+
+        flatten = check_flatten(spec, now)
+        if flatten.due:
+            result = flatten_positions(self.adapter, spec, now, execute=True)
+            payload = result.to_dict()
+            if result.failed or result.remaining or result.refusal:
+                return _InstrumentGuardResult(
+                    False,
+                    f"weekend flatten incomplete: {flatten.reason}",
+                    payload,
+                    flattened=True,
+                )
+            return _InstrumentGuardResult(
+                False,
+                f"weekend flatten complete: {flatten.reason}",
+                payload,
+                flattened=True,
+            )
+        if flatten.in_buffer:
+            return _InstrumentGuardResult(
+                False, flatten.reason, flatten.to_dict()
+            )
+
+        spread_price = self._spread_price()
+        spread = check_spread(spec, spread_price, fail_closed=True)
+        if not spread.allowed:
+            return _InstrumentGuardResult(
+                False, spread.reason, spread.to_dict()
+            )
+
+        events = await self._news_events(now)
+        news = check_news(spec, events, now)
+        if news.blocked:
+            return _InstrumentGuardResult(
+                False, news.reason, news.to_dict()
+            )
+
+        combined = entry_allowed(
+            spec,
+            now,
+            news_events=events,
+            spread_price=spread_price,
+        )
+        if not combined.allowed:
+            reason = ", ".join(combined.reasons) or "instrument_guard_blocked"
+            return _InstrumentGuardResult(False, reason, combined.to_dict())
+
+        return _InstrumentGuardResult(
+            True,
+            "clear",
+            {
+                "flatten": flatten.to_dict(),
+                "spread": spread.to_dict(),
+                "news": news.to_dict(),
+                "session": combined.session,
+            },
+        )
+
     def _pending_risk_usd(self, now: datetime) -> Optional[float]:
         """Stop risk of recorded-but-unsent VALID intents, in USD.
 
@@ -349,10 +516,55 @@ class LiveWindowRunner:
                 volume = float(record["volume"])
             except (KeyError, TypeError, ValueError):
                 return None
+            spec = instrument_spec_for(symbol)
+            if spec is not None:
+                total += spec.risk_usd(volume, entry, sl)
+                continue
             pip_size = pip_size_for_symbol(symbol)
             pips = abs(entry - sl) / pip_size
             total += pips * pip_value_per_lot(symbol) * abs(volume)
         return round(total, 4)
+
+    def _pending_cluster_risk_usd(
+        self, now: datetime
+    ) -> Optional[Dict[str, float]]:
+        """Stop risk of recorded-but-unsent VALID intents, by cluster."""
+        done = {t.get("intent_key") for t in _read_jsonl(self.transmissions_path)}
+        totals: Dict[str, float] = {}
+        for record in _read_jsonl(self.intents_path):
+            if record.get("status") != INTENT_VALID:
+                continue
+            key = str(record.get("key", ""))
+            if not key or key in done or not order_key_ok(record, now):
+                continue
+            symbol = str(record.get("symbol", ""))
+            spec = instrument_spec_for(symbol)
+            if spec is None:
+                return None
+            try:
+                entry = float(record["entry"])
+                sl = float(record["sl"])
+                volume = float(record["volume"])
+            except (KeyError, TypeError, ValueError):
+                return None
+            cluster = str(spec.cluster or "unclustered")
+            totals[cluster] = totals.get(cluster, 0.0) + spec.risk_usd(
+                volume, entry, sl
+            )
+        return {key: round(value, 4) for key, value in totals.items()}
+
+    def _cluster_risk(
+        self, positions: List[Any], now: datetime
+    ) -> Optional[Dict[str, float]]:
+        """Verified open + pending stop risk per correlation cluster."""
+        open_clusters = cluster_risk_usd(positions, symbol=self.pair)
+        pending_clusters = self._pending_cluster_risk_usd(now)
+        if open_clusters is None or pending_clusters is None:
+            return None
+        merged = dict(open_clusters)
+        for cluster, value in pending_clusters.items():
+            merged[cluster] = merged.get(cluster, 0.0) + value
+        return {key: round(value, 4) for key, value in merged.items()}
 
     def _aggregate_stop_risk(
         self, positions: List[Any], now: datetime,
@@ -405,12 +617,41 @@ class LiveWindowRunner:
         if snapshot is None:
             return {"signals": 0, "valid": 0, "refused": 0,
                     "error": f"warming up ({len(bars)} bars)"}
+        instrument = instrument_spec_for(self.pair)
+        risk_pct = float(self.caps.max_risk_per_trade_pct)
+        effective = getattr(self.policy, "_effective_risk_pct", None)
+        if callable(effective):
+            risk_pct = float(effective(instrument, equity=equity))
         if self._generator is None:
             self._generator = SpecSignalGenerator(
                 spec,
-                risk_per_trade_pct=float(self.caps.max_risk_per_trade_pct),
+                pip_size=(
+                    instrument.pip_size
+                    if instrument is not None
+                    else pip_size_for_symbol(self.pair)
+                ),
+                risk_per_trade_pct=risk_pct,
                 account_balance=equity,
+                contract_size=(
+                    float(instrument.contract_size)
+                    if instrument is not None
+                    else 100_000.0
+                ),
+                quote_to_account=(
+                    float(instrument.quote_to_account)
+                    if instrument is not None
+                    else 1.0
+                ),
             )
+        else:
+            self._generator.risk_per_trade_pct = risk_pct
+            self._generator.account_balance = equity
+            if instrument is not None:
+                self._generator.pip_size = instrument.pip_size
+                self._generator.contract_size = float(instrument.contract_size)
+                self._generator.quote_to_account = float(
+                    instrument.quote_to_account
+                )
         last = bars.iloc[-1]
         bar = BarData(
             timestamp=bars.index[-1].to_pydatetime(),
@@ -583,6 +824,7 @@ class LiveWindowRunner:
             }
 
         aggregate_risk = self._aggregate_stop_risk(positions, check_time)
+        cluster_risk = self._cluster_risk(positions, check_time)
         feed_state = sync_account_into(
             self.tracker, account,
             policy=self.policy, governor=self.governor,
@@ -591,6 +833,7 @@ class LiveWindowRunner:
             week_start_equity=snapshot.week_start_equity,
             equity_hwm=snapshot.equity_hwm,
             open_stop_risk_usd=aggregate_risk,
+            open_cluster_risk_usd=cluster_risk,
             now=check_time,
         )
 
@@ -609,6 +852,23 @@ class LiveWindowRunner:
                     * (self.caps.max_weekly_loss_pct / 100.0),
                     2,
                 )
+
+        guard = await self._instrument_guard(check_time)
+        if not guard.ok:
+            self.store.append_event({
+                "event": "instrument_guard_blocked",
+                "pair": self.pair,
+                "reason": guard.reason,
+                "flattened": guard.flattened,
+                "detail": guard.detail,
+            })
+            return {
+                "status": "flattened" if guard.flattened else "blocked",
+                "at": check_time.isoformat(),
+                "equity": feed_state.equity,
+                "reason": guard.reason,
+                "guard": guard.detail,
+            }
 
         bars = await self._latest_closed_bar(check_time)
         if bars is None or len(bars) < _WARMUP_BARS:
@@ -633,6 +893,7 @@ class LiveWindowRunner:
                 "week_start_equity": snapshot.week_start_equity,
                 "equity_hwm": snapshot.equity_hwm,
                 "open_stop_risk_usd": aggregate_risk,
+                "open_cluster_risk_usd": cluster_risk,
             },
             **dispatched,
         }

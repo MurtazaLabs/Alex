@@ -3,7 +3,12 @@
 from __future__ import annotations
 
 from typing import Optional
-from ..signal_rules.base_rule import SignalRule, MarketContext, Direction
+from ..signal_rules.base_rule import (
+    Direction,
+    MarketContext,
+    SignalRule,
+    StructureSnapshot,
+)
 
 
 def make_structure_rules() -> list[SignalRule]:

@@ -133,12 +133,14 @@ class ExecutionGovernor:
         self.limits = limits or GovernorLimits()
         self.journal = journal or IntentJournal()
         # DISARMED → ARMED → HALTED; re-arm only via human arm() from HALTED.
+        # A kill switch must be trippable even before arming: the safety
+        # action is never gated on the execution path being enabled.
         self._machine = StateMachine(
             "execution_governor",
             GOVERNOR_STATES,
             initial="DISARMED",
             transitions={
-                "DISARMED": ["ARMED"],
+                "DISARMED": ["ARMED", "HALTED"],
                 "ARMED": ["HALTED"],
                 "HALTED": [],  # only reset via arm() (guarded, see below)
             },

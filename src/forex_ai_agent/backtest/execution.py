@@ -11,6 +11,47 @@ from datetime import datetime
 from enum import Enum
 from typing import Any, Dict, List, Optional, Tuple
 
+from forex_ai_agent.instruments.spec import instrument_spec_for
+
+
+def contract_size_for(symbol: str) -> float:
+    """Broker contract size for ``symbol`` (FX 100k, gold 100).
+
+    Unknown symbols keep the historical FX-only 100,000 so legacy callers
+    behave exactly as before; every known instrument resolves through the
+    persisted spec table instead of guessing.
+    """
+    spec = instrument_spec_for(symbol)
+    return float(spec.contract_size) if spec is not None else 100_000.0
+
+
+def price_per_unit_for(symbol: str) -> float:
+    """Price distance of the quote unit used by spread/slippage inputs.
+
+    FX keeps the historical pip (0.0001, 0.01 for JPY quotes).  Metals use
+    0.01 price units (ten broker points for XAUUSDm) so a $0.30 gold spread
+    is expressed as ``30.0`` in ``DEFAULT_SPREADS``.
+    """
+    spec = instrument_spec_for(symbol)
+    if spec is not None:
+        return float(spec.point) * 10.0
+    return 0.01 if "JPY" in str(symbol).upper() else 0.0001
+
+
+def quote_to_account_for(symbol: str) -> float:
+    """Conversion factor from the instrument's quote currency to USD."""
+    spec = instrument_spec_for(symbol)
+    return float(spec.quote_to_account) if spec is not None else 1.0
+
+
+def pip_value_per_lot_for(symbol: str) -> float:
+    """Account-currency value of one quote unit per lot."""
+    return (
+        contract_size_for(symbol)
+        * price_per_unit_for(symbol)
+        * quote_to_account_for(symbol)
+    )
+
 
 class OrderType(Enum):
     MARKET = "MARKET"
@@ -240,7 +281,7 @@ class PercentageCommissionModel(CommissionModel):
         price: float,
         side: OrderSide,
     ) -> float:
-        notional = volume * 100000 * price  # standard lot
+        notional = volume * contract_size_for(symbol) * price
         return notional * self.percentage
 
 
@@ -281,9 +322,8 @@ class FixedSwapModel(SwapModel):
             points = self.swap_long.get(symbol, -0.5)
         else:
             points = self.swap_short.get(symbol, -0.5)
-        # Convert points to currency (simplified)
-        pip_value = 10.0 if "JPY" not in symbol else 1000.0
-        return points * volume * pip_value * days_held
+        # Convert quote units to account currency (instrument-aware).
+        return points * volume * pip_value_per_lot_for(symbol) * days_held
 
 
 class TrippleSwapWednesday(SwapModel):
@@ -318,6 +358,8 @@ DEFAULT_SPREADS = {
     "EUR/GBP": 1.5,
     "EUR/JPY": 2.0,
     "GBP/JPY": 3.0,
+    # Metals: quote unit is 0.01 price, so 30.0 == a $0.30 spread.
+    "XAU/USD": 30.0,
 }
 
 DEFAULT_COMMISSION = PerLotCommissionModel(7.0)  # $7 per lot per side
@@ -328,11 +370,14 @@ DEFAULT_SWAP = FixedSwapModel(
         "USD/CHF": 0.3, "AUD/USD": -0.2, "USD/CAD": -0.1,
         "NZD/USD": -0.3, "EUR/GBP": -0.2, "EUR/JPY": 0.1,
         "GBP/JPY": -0.5,
+        # Gold swap points are $0.01 units per lot per day.
+        "XAU/USD": -2.0,
     },
     swap_short={
         "EUR/USD": 0.2, "GBP/USD": 0.1, "USD/JPY": -0.8,
         "USD/CHF": -0.5, "AUD/USD": 0.3, "USD/CAD": 0.2,
         "NZD/USD": 0.4, "EUR/GBP": 0.1, "EUR/JPY": -0.3,
         "GBP/JPY": -1.0,
+        "XAU/USD": 1.0,
     },
 )

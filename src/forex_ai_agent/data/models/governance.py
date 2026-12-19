@@ -92,4 +92,30 @@ class ActivityEvent(UUIDPkMixin, Base):
     )
 
 
-__all__ = ["PermissionAudit", "ActivityEvent"]
+class DirectorLock(UUIDPkMixin, Base):
+    """Single-flight lease for the autonomy director.
+
+    One row per named scheduler.  ``expires_at`` is the crash-recovery TTL:
+    a process that dies while holding the lease cannot block autonomy
+    forever, while a live process renews the lease before each action.  The
+    unique ``name`` is the database-level arbiter between processes.
+    """
+
+    __tablename__ = "director_lock"
+
+    name: Mapped[str] = mapped_column(
+        String(64), unique=True, nullable=False, default="director", index=True
+    )
+    owner: Mapped[str] = mapped_column(String(128), nullable=False)
+    acquired_at: Mapped[datetime] = mapped_column(
+        DateTime(timezone=True),
+        nullable=False,
+        default=_monotonic_utcnow,
+        server_default=func.now(),
+    )
+    expires_at: Mapped[datetime] = mapped_column(
+        DateTime(timezone=True), nullable=False, index=True
+    )
+
+
+__all__ = ["PermissionAudit", "ActivityEvent", "DirectorLock"]

@@ -39,6 +39,21 @@
   filter: blur(28px);
 }
 
+/* Knowledge upload (S5): drag/drop target for content-addressed documents */
+.upload-box {
+  margin-top: var(--sp-4);
+  padding: var(--sp-5);
+  border: 1px dashed var(--border-default);
+  border-radius: var(--r-md);
+  text-align: center;
+  color: var(--text-secondary);
+  background: rgba(255, 255, 255, 0.015);
+}
+.upload-box .big { display: block; font-size: 1.7rem; color: var(--text-muted); margin-bottom: 6px; }
+.upload-box .hint { margin-top: 6px; }
+.upload-box.dragover { border-color: var(--accent); background: var(--accent-dim); color: var(--text-primary); }
+.upload-box.busy { opacity: 0.6; pointer-events: none; }
+
 /* Tables */
 .table-wrap { overflow-x: auto; }
 .table { width: 100%; border-collapse: collapse; font-size: var(--fs-base); }

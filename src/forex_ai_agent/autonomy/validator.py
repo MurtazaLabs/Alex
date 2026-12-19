@@ -50,14 +50,22 @@ class SpecSignalGenerator:
         cooldown_bars: int = 12,
         risk_per_trade_pct: float = 0.01,
         account_balance: float = 100_000.0,
+        contract_size: float = 100_000.0,
+        quote_to_account: float = 1.0,
     ) -> None:
         self.spec = spec
         self.pip_size = pip_size
         self.cooldown_bars = max(1, cooldown_bars)
         self.risk_per_trade_pct = risk_per_trade_pct
         self.account_balance = account_balance
+        self.contract_size = float(contract_size)
+        self.quote_to_account = float(quote_to_account)
         self._prev: Dict[str, Dict[str, float]] = {}
         self._bars_since_signal: Dict[str, int] = {}
+        # Cooldowns and stateful crosses advance once per BAR, never once per
+        # call: the paper bridge may evaluate the same closed bar several times
+        # without silently ageing the cooldown or duplicating a signal.
+        self._last_bar_time: Dict[str, Any] = {}
 
     def _values(self, indicators: Dict[str, float], close: float) -> Dict[str, float]:
         return {
@@ -103,6 +111,16 @@ class SpecSignalGenerator:
         for symbol, bar in data.items():
             if bar is None:
                 continue
+            # A repeated evaluation of the same closed bar is not a new
+            # decision: return no signal and leave every counter untouched.
+            # Dedupe on the bar's own timestamp when it carries one; the
+            # caller-supplied ``timestamp`` may be a wall clock (repro tests)
+            # or coarse on Windows and must not merge two genuine bars.
+            bar_time = getattr(bar, "timestamp", None)
+            if bar_time is not None:
+                if self._last_bar_time.get(symbol) == bar_time:
+                    continue
+                self._last_bar_time[symbol] = bar_time
             vals = self._values(indicators.get(symbol, {}), float(bar.close))
             # Only require the values this spec actually reads — an unrelated
             # indicator missing from a partial snapshot must not skip the bar
@@ -162,14 +180,17 @@ class SpecSignalGenerator:
                 tp = entry - self.spec.atr_tp_mult * atr
                 direction = "SHORT"
             # Risk-normalized size: SL hit ≈ risk_per_trade_pct of equity,
-            # independent of pair/quote currency (engine P&L uses fixed
-            # 100k contract units).
+            # using the instrument's own contract/quote math (gold is 100
+            # units, not the legacy FX 100k).
             sl_dist = abs(entry - sl)
             volume = 1.0
-            if sl_dist > 0:
-                volume = (self.account_balance * self.risk_per_trade_pct) / (
-                    sl_dist * 100_000.0
-                )
+            per_lot = (
+                sl_dist * self.contract_size * self.quote_to_account
+            )
+            if per_lot > 0:
+                volume = (
+                    self.account_balance * self.risk_per_trade_pct
+                ) / per_lot
             volume = max(0.01, min(5.0, volume))
             signals.append(
                 {
@@ -397,11 +418,6 @@ class BacktestValidator:
         # Engine returns nested metric groups; flatten the ones we gate on.
         summary = dict(raw_metrics.get("summary") or {})
         portfolio = dict(raw_metrics.get("portfolio") or {})
-        metrics = {
-            **summary,
-            "max_drawdown": portfolio.get("max_drawdown_pct", 0.0) / 100.0,
-            "final_equity": getattr(result, "stats", {}).get("final_equity"),
-        }
         report.full_backtest = {
             "total_trades": summary.get("total_trades", 0),
             "win_rate": summary.get("win_rate", 0.0),

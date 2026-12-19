@@ -31,8 +31,13 @@ import hashlib
 import logging
 from dataclasses import dataclass, field
 from datetime import datetime, timedelta
-from typing import Any, Dict, List, Optional
+from typing import Any, Dict, List, Mapping, Optional
 
+from ..instruments.spec import (
+    DEFAULT_INSTRUMENT_SPECS,
+    InstrumentSpec,
+    instrument_spec_for,
+)
 from ..utils.math_helpers import (
     pip_size_for_symbol,
     pips_between,
@@ -56,6 +61,8 @@ __all__ = [
     "INTENT_REFUSED_WEEKLY_LOSS",
     "INTENT_REFUSED_DRAWDOWN",
     "INTENT_REFUSED_AGGREGATE_RISK",
+    "INTENT_REFUSED_CLUSTER_RISK",
+    "INTENT_REFUSED_SPREAD",
     "INTENT_REFUSED_UNVERIFIED_RISK",
     "INTENT_REFUSED_RISK_BUDGET",
     "INTENT_REFUSED_UNTRADEABLE",
@@ -70,6 +77,8 @@ INTENT_REFUSED_DAILY_LOSS = "REFUSED_DAILY_LOSS"
 INTENT_REFUSED_WEEKLY_LOSS = "REFUSED_WEEKLY_LOSS"
 INTENT_REFUSED_DRAWDOWN = "REFUSED_DRAWDOWN"
 INTENT_REFUSED_AGGREGATE_RISK = "REFUSED_AGGREGATE_RISK"
+INTENT_REFUSED_CLUSTER_RISK = "REFUSED_CLUSTER_RISK"
+INTENT_REFUSED_SPREAD = "REFUSED_SPREAD"
 INTENT_REFUSED_UNVERIFIED_RISK = "REFUSED_UNVERIFIED_RISK"
 INTENT_REFUSED_RISK_BUDGET = "REFUSED_RISK_BUDGET"
 INTENT_REFUSED_UNTRADEABLE = "REFUSED_UNTRADEABLE"
@@ -96,6 +105,8 @@ class PolicyCaps:
     max_aggregate_stop_risk_pct: float = (
         ACTIVE_MANDATE.max_aggregate_stop_risk_pct
     )
+    #: Max direction-blind stop risk per correlation cluster (plan D7: USD 0.50%).
+    max_cluster_stop_risk_pct: float = 0.50
     #: Maximum daily loss as % of equity (mandate: 1.0%)
     max_daily_loss_pct: float = ACTIVE_MANDATE.max_daily_loss_pct
     #: Maximum weekly loss as % of equity (mandate: 2.0%)
@@ -158,6 +169,16 @@ class OrderIntent:
     status: str = INTENT_VALID
     #: Why refused (if not valid)
     refusal_reason: str = ""
+    #: Stop distance in price terms (works for FX and metals)
+    sl_distance_price: float = 0.0
+    #: Actual planned stop risk for the sized volume (budget is ``risk_usd``)
+    planned_risk_usd: float = 0.0
+    #: Correlation cluster used by the direction-blind cluster cap
+    cluster: str = ""
+    #: Instrument spec version used for the risk math
+    instrument_spec_version: int = 0
+    #: Deterministic inputs that produced the size (audit trail)
+    risk_inputs: Dict[str, Any] = field(default_factory=dict)
 
     def is_expired(self, now: Optional[datetime] = None) -> bool:
         """Check if the intent has expired."""
@@ -175,9 +196,14 @@ class OrderIntent:
             "tp": self.tp,
             "entry": self.entry,
             "risk_usd": round(self.risk_usd, 2),
+            "planned_risk_usd": round(self.planned_risk_usd, 4),
             "sl_pips": round(self.sl_pips, 1),
+            "sl_distance_price": round(self.sl_distance_price, 8),
             "rr_ratio": round(self.rr_ratio, 2),
             "equity": round(self.equity, 2),
+            "cluster": self.cluster,
+            "instrument_spec_version": int(self.instrument_spec_version),
+            "risk_inputs": dict(self.risk_inputs),
             "created_at": self.created_at.isoformat(),
             "expires_at": self.expires_at.isoformat(),
             "strategy_id": self.strategy_id,
@@ -196,8 +222,21 @@ class ExecutionPolicy:
     a human can approve.
     """
 
-    def __init__(self, caps: Optional[PolicyCaps] = None) -> None:
+    def __init__(
+        self,
+        caps: Optional[PolicyCaps] = None,
+        *,
+        specs: Optional[Mapping[str, InstrumentSpec]] = None,
+    ) -> None:
         self.caps = caps or PolicyCaps()
+        # Symbol -> immutable instrument spec.  The built-in defaults keep
+        # EUR/USD behavior identical and give gold its real contract size.
+        # An explicitly empty mapping disables the spec path (legacy FX math).
+        self._specs: Dict[str, InstrumentSpec] = (
+            dict(DEFAULT_INSTRUMENT_SPECS)
+            if specs is None
+            else {str(k): v for k, v in specs.items()}
+        )
         # Track open positions and daily P&L (fed by the caller)
         self._open_positions: int = 0
         self._daily_pnl: float = 0.0
@@ -209,6 +248,100 @@ class ExecutionPolicy:
         self._week_start_equity: float = 0.0
         self._equity_hwm: float = 0.0
         self._open_stop_risk_usd: Optional[float] = None
+        # Cluster -> verified open stop risk in USD.  ``None`` means the
+        # caller did not supply cluster detail; the aggregate check remains
+        # the fail-closed guard in that case.
+        self._open_cluster_risk_usd: Optional[Dict[str, float]] = None
+
+    def spec_for(self, symbol: str) -> Optional[InstrumentSpec]:
+        """Resolve an instrument spec, or None for the legacy FX-only path."""
+        spec = instrument_spec_for(symbol, self._specs)
+        if spec is not None:
+            return spec
+        return None
+
+    def _capital_decision(
+        self, *, equity: Optional[float] = None
+    ) -> Optional[Any]:
+        """Account-level capital policy decision for the current state.
+
+        Returns ``None`` before the caller has fed any equity (legacy
+        construction path); once equity is known the S2 tier table and the
+        drawdown modifier become binding, never looser than the hard caps.
+        """
+        from .capital_policy import CAPITAL_POLICY
+
+        current = float(
+            self._current_equity if equity is None else float(equity)
+        )
+        if current <= 0:
+            return None
+        day_start = self._day_start_equity or current
+        week_start = self._week_start_equity or current
+        hwm = self._equity_hwm or current
+        daily_loss_pct = (
+            max(0.0, (day_start - current) / day_start * 100.0)
+            if day_start > 0
+            else 0.0
+        )
+        weekly_loss_pct = (
+            max(0.0, (week_start - current) / week_start * 100.0)
+            if week_start > 0
+            else 0.0
+        )
+        open_risk: Optional[float]
+        if self._open_positions > 0:
+            open_risk = self._open_stop_risk_usd
+        else:
+            open_risk = 0.0
+        return CAPITAL_POLICY.decide(
+            current,
+            equity_hwm=hwm,
+            daily_loss_pct=daily_loss_pct,
+            weekly_loss_pct=weekly_loss_pct,
+            open_positions=self._open_positions,
+            open_stop_risk_usd=open_risk,
+        )
+
+    def _effective_risk_pct(
+        self, spec: Optional[InstrumentSpec], *, equity: Optional[float] = None
+    ) -> float:
+        pct = float(self.caps.max_risk_per_trade_pct)
+        if spec is not None:
+            pct = min(pct, float(spec.risk_cap_pct))
+        decision = self._capital_decision(equity=equity)
+        if decision is not None:
+            if decision.halted or decision.risk_pct <= 0.0:
+                return 0.0
+            pct = min(pct, float(decision.risk_pct))
+        return pct
+
+    def capital_snapshot(self) -> Optional[Dict[str, Any]]:
+        """JSON-safe account decision for read-only surfaces (Monitor/Risk)."""
+        decision = self._capital_decision()
+        return None if decision is None else decision.to_dict()
+
+    def _clamp_volume(
+        self, spec: InstrumentSpec, volume: float
+    ) -> float:
+        """Apply the policy's outer lot band without ever clamping up.
+
+        The E4 window still runs 0.01-lot-only; a larger policy size is
+        clamped DOWN to that band (never up past the risk budget).
+        """
+        if volume <= 0.0:
+            return 0.0
+        low = float(spec.volume_min)
+        high = float(spec.volume_max)
+        if self.caps.min_lot_size > low:
+            low = float(self.caps.min_lot_size)
+        if self.caps.max_lot_size < high:
+            high = float(self.caps.max_lot_size)
+        if high < low - 1e-12:
+            return 0.0
+        if volume < low - 1e-12:
+            return 0.0
+        return min(high, volume)
 
     def update_account_state(
         self,
@@ -221,6 +354,7 @@ class ExecutionPolicy:
         week_start_equity: Optional[float] = None,
         equity_hwm: Optional[float] = None,
         open_stop_risk_usd: Optional[float] = None,
+        open_cluster_risk_usd: Optional[Mapping[str, float]] = None,
         now: Optional[datetime] = None,
     ) -> None:
         """Update the policy's view of the account (called by the caller each cycle).
@@ -258,6 +392,11 @@ class ExecutionPolicy:
         self._open_stop_risk_usd = (
             None if open_stop_risk_usd is None else float(open_stop_risk_usd)
         )
+        self._open_cluster_risk_usd = (
+            None
+            if open_cluster_risk_usd is None
+            else {str(k): float(v) for k, v in open_cluster_risk_usd.items()}
+        )
 
     def create_intent(
         self,
@@ -270,45 +409,96 @@ class ExecutionPolicy:
         strategy_id: str = "",
         source_id: str = "",
         comment: str = "",
+        spread_price: Optional[float] = None,
         now: Optional[datetime] = None,
     ) -> OrderIntent:
         """Create an order intent from a signal, validated against all caps.
 
         Every field is computed deterministically. The intent is either VALID
         or carries a refusal_reason explaining exactly which cap was violated.
+
+        ``spread_price`` is optional: when supplied, an abnormal spread is a
+        refusal (gold D7).  It is the ask-bid difference in price terms.
         """
         check = now or datetime.utcnow()
         equity = self._current_equity
+        spec = self.spec_for(symbol)
 
         # --- Validation chain ---
         refusal = self._validate(
             symbol=symbol, side=side, entry=entry,
             stop_loss=stop_loss, take_profit=take_profit,
-            equity=equity, now=check,
+            equity=equity, now=check, spec=spec,
+            spread_price=spread_price,
         )
         if refusal:
             return self._refused_intent(
                 symbol=symbol, side=side, entry=entry,
                 stop_loss=stop_loss, take_profit=take_profit,
-                equity=equity, now=check,
+                equity=equity, now=check, spec=spec,
                 reason=refusal, strategy_id=strategy_id,
                 source_id=source_id, comment=comment,
             )
 
-        # --- Deterministic sizing ---
-        risk_usd = equity * (self.caps.max_risk_per_trade_pct / 100.0)
-        pip_size = pip_size_for_symbol(symbol)
-        sl_pips = pips_between(entry, stop_loss, pip_size)
-        volume = position_size_lots(
-            account_equity=equity,
-            risk_percent=self.caps.max_risk_per_trade_pct,
-            entry_price=entry,
-            stop_loss=stop_loss,
-            symbol=symbol,
-            min_lot_size=self.caps.min_lot_size,
-            max_lot_size=self.caps.max_lot_size,
-            lot_step=self.caps.lot_step,
-        )
+        # --- Deterministic sizing (instrument-aware when a spec exists) ---
+        effective_pct = self._effective_risk_pct(spec, equity=equity)
+        risk_usd = equity * (effective_pct / 100.0)
+        if spec is not None:
+            sl_units = spec.stop_distance_units(entry, stop_loss)
+            volume = self._clamp_volume(
+                spec,
+                spec.size_lots(
+                    equity=equity,
+                    risk_pct=effective_pct,
+                    entry=entry,
+                    stop_loss=stop_loss,
+                ),
+            )
+            if volume <= 0.0:
+                return self._refused_intent(
+                    symbol=symbol, side=side, entry=entry,
+                    stop_loss=stop_loss, take_profit=take_profit,
+                    equity=equity, now=check, spec=spec,
+                    reason=INTENT_REFUSED_UNTRADEABLE,
+                    strategy_id=strategy_id,
+                    source_id=source_id, comment=comment,
+                )
+            planned_risk = spec.risk_usd(volume, entry, stop_loss)
+            risk_inputs = {
+                "model": "instrument_spec",
+                "risk_pct": effective_pct,
+                "budget_usd": round(risk_usd, 6),
+                "contract_size": float(spec.contract_size),
+                "quote_to_account": float(spec.quote_to_account),
+                "stop_distance_price": spec.stop_distance_price(entry, stop_loss),
+                "stop_unit": spec.price_unit,
+                "spec_version": int(spec.spec_version),
+            }
+        else:
+            pip_size = pip_size_for_symbol(symbol)
+            sl_units = pips_between(entry, stop_loss, pip_size)
+            volume = position_size_lots(
+                account_equity=equity,
+                risk_percent=effective_pct,
+                entry_price=entry,
+                stop_loss=stop_loss,
+                symbol=symbol,
+                min_lot_size=self.caps.min_lot_size,
+                max_lot_size=self.caps.max_lot_size,
+                lot_step=self.caps.lot_step,
+            )
+            planned_risk = 0.0
+            risk_inputs = {
+                "model": "legacy_fx",
+                "risk_pct": effective_pct,
+                "budget_usd": round(risk_usd, 6),
+                "contract_size": 100_000.0,
+                "quote_to_account": 1.0,
+                "stop_distance_price": abs(float(entry) - float(stop_loss)),
+                "stop_unit": "pips",
+                "spec_version": 0,
+            }
+        sl_distance_price = abs(float(entry) - float(stop_loss))
         rr = risk_reward_ratio(entry, stop_loss, take_profit)
 
         # Generate idempotent key
@@ -318,16 +508,23 @@ class ExecutionPolicy:
         return OrderIntent(
             key=key, symbol=symbol, side=side, volume=volume,
             sl=stop_loss, tp=take_profit, entry=entry,
-            risk_usd=risk_usd, sl_pips=sl_pips, rr_ratio=rr,
+            risk_usd=risk_usd, sl_pips=sl_units, rr_ratio=rr,
             equity=equity, created_at=check, expires_at=expires_at,
             strategy_id=strategy_id, source_id=source_id,
             comment=comment, status=INTENT_VALID,
+            sl_distance_price=sl_distance_price,
+            planned_risk_usd=planned_risk,
+            cluster=spec.cluster if spec else "",
+            instrument_spec_version=spec.spec_version if spec else 0,
+            risk_inputs=risk_inputs,
         )
 
     def _validate(
         self, *, symbol: str, side: str, entry: float,
         stop_loss: float, take_profit: float, equity: float,
         now: datetime,
+        spec: Optional[InstrumentSpec] = None,
+        spread_price: Optional[float] = None,
     ) -> str:
         """Return empty string if valid, or the refusal reason."""
         if equity <= 0:
@@ -380,7 +577,8 @@ class ExecutionPolicy:
             return INTENT_REFUSED_UNVERIFIED_RISK
         open_risk = self._open_stop_risk_usd or 0.0
         projected_risk = (
-            open_risk + equity * (self.caps.max_risk_per_trade_pct / 100.0)
+            open_risk
+            + equity * (self._effective_risk_pct(spec, equity=equity) / 100.0)
         )
         if equity > 0 and projected_risk > (
             equity * (self.caps.max_aggregate_stop_risk_pct / 100.0)
@@ -392,41 +590,91 @@ class ExecutionPolicy:
         if rr < self.caps.min_risk_reward:
             return INTENT_REFUSED_RISK_CAP
 
-        # Tradeability: SL distance must be > 0
-        pip_size = pip_size_for_symbol(symbol)
-        sl_pips = pips_between(entry, stop_loss, pip_size)
-        if sl_pips < 1.0:  # minimum 1 pip stop
-            return INTENT_REFUSED_UNTRADEABLE
+        # Spread ceiling: refuse abnormal spreads instead of widening stops.
+        if spec is not None and spread_price is not None:
+            from ..instruments.guards import check_spread
+
+            if not check_spread(spec, spread_price, fail_closed=True).allowed:
+                return INTENT_REFUSED_SPREAD
+
+        # Tradeability: the stop must clear the instrument's floor.
+        if spec is not None:
+            sl_units = spec.stop_distance_units(entry, stop_loss)
+            if spec.stop_distance_price(entry, stop_loss) < (
+                spec.min_stop_distance_price - 1e-12
+            ):
+                return INTENT_REFUSED_UNTRADEABLE
+        else:
+            pip_size = pip_size_for_symbol(symbol)
+            sl_units = pips_between(entry, stop_loss, pip_size)
+            if sl_units < 1.0:  # minimum 1 pip stop
+                return INTENT_REFUSED_UNTRADEABLE
 
         # Mandate: the minimum lot must FIT the per-trade risk budget.
         # If even min_lot would risk more than the budget, refuse --
         # never clamp the size up (a min-lot trade that violates the
         # budget is not taken).
-        raw_volume = raw_position_size_lots(
-            account_equity=equity,
-            risk_percent=self.caps.max_risk_per_trade_pct,
-            entry_price=entry, stop_loss=stop_loss, symbol=symbol,
-        )
+        effective_pct = self._effective_risk_pct(spec, equity=equity)
+        if spec is not None:
+            raw_volume = spec.raw_lots(
+                equity=equity,
+                risk_pct=effective_pct,
+                entry=entry,
+                stop_loss=stop_loss,
+            )
+            min_lot = float(spec.volume_min)
+        else:
+            raw_volume = raw_position_size_lots(
+                account_equity=equity,
+                risk_percent=effective_pct,
+                entry_price=entry, stop_loss=stop_loss, symbol=symbol,
+            )
+            min_lot = float(self.caps.min_lot_size)
         if raw_volume <= 0.0:
             return INTENT_REFUSED_UNTRADEABLE
         # Tolerate float noise on the boundary (a 20-pip distance computes as
         # 19.9999.. pips): a budget that meets the minimum lot's risk exactly
         # passes; anything genuinely smaller is refused.
-        budget_epsilon = self.caps.min_lot_size * 1e-6
-        if raw_volume < self.caps.min_lot_size - budget_epsilon:
+        budget_epsilon = min_lot * 1e-6
+        if raw_volume < min_lot - budget_epsilon:
             return INTENT_REFUSED_RISK_BUDGET
 
         # Size must be within lot bounds
-        volume = position_size_lots(
-            account_equity=equity,
-            risk_percent=self.caps.max_risk_per_trade_pct,
-            entry_price=entry, stop_loss=stop_loss, symbol=symbol,
-            min_lot_size=self.caps.min_lot_size,
-            max_lot_size=self.caps.max_lot_size,
-            lot_step=self.caps.lot_step,
-        )
-        if volume < self.caps.min_lot_size:
+        if spec is not None:
+            volume = self._clamp_volume(
+                spec,
+                spec.size_lots(
+                    equity=equity,
+                    risk_pct=effective_pct,
+                    entry=entry,
+                    stop_loss=stop_loss,
+                ),
+            )
+        else:
+            volume = position_size_lots(
+                account_equity=equity,
+                risk_percent=effective_pct,
+                entry_price=entry, stop_loss=stop_loss, symbol=symbol,
+                min_lot_size=self.caps.min_lot_size,
+                max_lot_size=self.caps.max_lot_size,
+                lot_step=self.caps.lot_step,
+            )
+        if volume < min_lot:
             return INTENT_REFUSED_UNTRADEABLE
+
+        # D7: direction-blind cluster cap (USD default 0.50%).  Applied only
+        # when the caller supplied verified cluster detail; the aggregate
+        # check above remains the fail-closed guard otherwise.
+        if spec is not None and self._open_cluster_risk_usd is not None:
+            planned = spec.risk_usd(volume, entry, stop_loss)
+            cluster_open = float(
+                self._open_cluster_risk_usd.get(spec.cluster, 0.0)
+            )
+            cluster_limit = equity * (
+                self.caps.max_cluster_stop_risk_pct / 100.0
+            )
+            if cluster_open + planned > cluster_limit + 1e-9:
+                return INTENT_REFUSED_CLUSTER_RISK
 
         return ""
 
@@ -435,17 +683,24 @@ class ExecutionPolicy:
         stop_loss: float, take_profit: float, equity: float,
         now: datetime, reason: str, strategy_id: str = "",
         source_id: str = "", comment: str = "",
+        spec: Optional[InstrumentSpec] = None,
     ) -> OrderIntent:
         """Build a refused intent for audit trail."""
         key = self._intent_key(symbol, side, 0.0, stop_loss, take_profit, now)
+        sl_units = 0.0
+        if spec is not None:
+            sl_units = spec.stop_distance_units(entry, stop_loss)
         return OrderIntent(
             key=key, symbol=symbol, side=side, volume=0.0,
             sl=stop_loss, tp=take_profit, entry=entry,
-            risk_usd=0.0, sl_pips=0.0, rr_ratio=0.0,
+            risk_usd=0.0, sl_pips=sl_units, rr_ratio=0.0,
             equity=equity, created_at=now,
             expires_at=now + timedelta(seconds=self.caps.intent_expiry_seconds),
             strategy_id=strategy_id, source_id=source_id,
             comment=comment, status=reason, refusal_reason=reason,
+            sl_distance_price=abs(float(entry) - float(stop_loss)),
+            cluster=spec.cluster if spec else "",
+            instrument_spec_version=spec.spec_version if spec else 0,
         )
 
     @staticmethod

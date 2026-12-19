@@ -117,6 +117,15 @@ def _assert_tripped(gov: ExecutionGovernor, reason: str) -> None:
     assert "kill_switch_tripped" in kinds
 
 
+def test_kill_switch_is_available_before_arming():
+    """A disarmed governor can still be tripped; safety is never gated."""
+    gov = ExecutionGovernor(GovernorLimits())
+    assert gov.state.state == "DISARMED"
+    gov.trip(TRIP_MANUAL)
+    _assert_tripped(gov, TRIP_MANUAL)
+    assert gov.events[-1]["from_state"] == "DISARMED"
+
+
 def test_trip_manual_and_human_rearm():
     gov = ExecutionGovernor(GovernorLimits())
     gov.arm()

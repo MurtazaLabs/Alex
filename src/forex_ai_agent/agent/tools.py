@@ -1476,6 +1476,7 @@ async def explain_overfit_tool(args: "ExplainOverfitArgs") -> "ExplainOverfitRes
 async def replay_repro_tool(args: ReplayReproArgs) -> ReplayReproResult:
     """Re-run a stored repro and compare against the stored gate numbers."""
     from forex_ai_agent.agent.repro import replay_spec_run, rules_hash
+    from forex_ai_agent.strategy.versioning import create_version_manager
 
     vm = await create_version_manager()
     strategy = vm.get_version(args.strategy_id)

@@ -12,7 +12,7 @@ from uuid import uuid4
 
 import numpy as np
 
-from forex_ai_agent.core.event_bus import EventBus, InMemoryEventBus
+from forex_ai_agent.core.event_bus import Event, EventBus, InMemoryEventBus
 from forex_ai_agent.strategy.versioning import StrategyVersion, StrategyVersionManager
 from forex_ai_agent.backtest import BacktestEngine, BacktestConfig, run_backtest
 

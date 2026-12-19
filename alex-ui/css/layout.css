@@ -116,7 +116,24 @@
 }
 .topbar-title { font-size: var(--fs-lg); font-weight: var(--fw-semibold); }
 .topbar-sub { font-size: var(--fs-sm); color: var(--text-muted); }
-.topbar-actions { margin-left: auto; display: flex; align-items: center; gap: var(--sp-2); }
+.topbar-actions { margin-left: auto; display: flex; align-items: center; gap: var(--sp-2); flex-wrap: wrap; justify-content: flex-end; }
+.topbar-actions .badge { white-space: nowrap; }
+
+/* Persistent level-4 banner: topbar-adjacent, never modal. */
+.live-banner {
+  position: fixed;
+  top: var(--topbar-h);
+  left: var(--sidebar-w);
+  right: 0;
+  z-index: calc(var(--z-topbar) - 1);
+  padding: 7px var(--sp-6);
+  background: rgba(242, 183, 92, 0.16);
+  border-bottom: 1px solid rgba(242, 183, 92, 0.45);
+  color: var(--warning);
+  font-size: var(--fs-sm);
+  letter-spacing: 0.02em;
+  backdrop-filter: blur(8px);
+}
 
 /* ==========================================================================
    Main content area
@@ -189,5 +206,6 @@
   .sidebar.open { transform: translateX(0); }
   .nav-toggle { display: inline-flex !important; }
   .main { padding: var(--sp-4); }
+  .live-banner { left: 0; }
 }
 .nav-toggle { display: none; }

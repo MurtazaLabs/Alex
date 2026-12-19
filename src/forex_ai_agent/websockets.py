@@ -12,7 +12,7 @@ from __future__ import annotations
 import asyncio
 import json
 import logging
-from typing import Any, Dict, Set, Optional
+from typing import Any, Dict, List, Optional, Set
 
 from fastapi import WebSocket, WebSocketDisconnect
 from starlette.websockets import WebSocketState
@@ -63,7 +63,7 @@ class WSConnectionManager:
             self.user_subscriptions[websocket] = [t for t in subs if t != topic]
             logger.debug(f"Unsubscribed from {topic}")
 
-    async def broadcast(self, message: Dict[str, any], topics: Optional[List[str]] = None) -> None:
+    async def broadcast(self, message: Dict[str, Any], topics: Optional[List[str]] = None) -> None:
         """Broadcast a message to active connections."""
         # Filter by topics if specified
         targets = self.active_connections

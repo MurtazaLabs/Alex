@@ -2,7 +2,12 @@
 
 from __future__ import annotations
 
-from ..signal_rules.base_rule import SignalRule, MarketContext, Direction
+from ..signal_rules.base_rule import (
+    Direction,
+    HTFContext,
+    MarketContext,
+    SignalRule,
+)
 
 
 def make_trend_rules() -> list[SignalRule]:

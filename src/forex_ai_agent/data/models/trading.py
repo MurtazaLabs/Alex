@@ -5,7 +5,18 @@ from datetime import datetime
 from decimal import Decimal
 from typing import Any, Optional
 
-from sqlalchemy import DateTime, ForeignKey, Numeric, String, func, BIGINT, VARCHAR, Index, Integer, UUID, UUID
+from sqlalchemy import (
+    BIGINT,
+    DateTime,
+    ForeignKey,
+    Index,
+    Integer,
+    Numeric,
+    String,
+    VARCHAR,
+    func,
+    text,
+)
 from sqlalchemy.orm import Mapped, mapped_column
 
 from .base import Base, JSONType, TimestampMixin, UUIDPkMixin, UUID4
@@ -21,7 +32,7 @@ class Position(UUIDPkMixin, TimestampMixin, Base):
     __tablename__ = "positions"
 
     pair_id: Mapped[UUID4] = mapped_column(ForeignKey("pairs.id"), nullable=False)
-    strategy_version: Mapped[str] = mapped_column(String(20), nullable=False)
+    strategy_version: Mapped[Optional[str]] = mapped_column(VARCHAR(20))
 
     side: Mapped[str] = mapped_column(String(10), nullable=False)  # LONG/SHORT
     volume: Mapped[Decimal] = mapped_column(Numeric(10, 2), nullable=False)
@@ -38,16 +49,11 @@ class Position(UUIDPkMixin, TimestampMixin, Base):
     reason: Mapped[str] = mapped_column(String(30))
     mae: Mapped[float] = mapped_column(SA_DECIMAL(10, 2), default=0.0)
     mfe: Mapped[float] = mapped_column(SA_DECIMAL(10, 2), default=0.0)
-    signal_id: Mapped[Optional[UUID4]] = mapped_column(PG_UUID(as_uuid=True), ForeignKey("signals.id"))
-    strategy_version: Mapped[Optional[str]] = mapped_column(VARCHAR(20))
+    signal_id: Mapped[Optional[UUID4]] = mapped_column(
+        PG_UUID(as_uuid=True), ForeignKey("signals.id")
+    )
     r_multiple: Mapped[float] = mapped_column(SA_DECIMAL(8, 4), default=0.0)
-
     status: Mapped[str] = mapped_column(VARCHAR(20), default="OPEN")
-    mae: Mapped[float] = mapped_column(SA_DECIMAL(10, 2), default=0.0)
-    mfe: Mapped[float] = mapped_column(SA_DECIMAL(10, 2), default=0.0)
-    signal_id: Mapped[Optional[UUID4]] = mapped_column(PG_UUID(as_uuid=True), ForeignKey("signals.id"))
-    strategy_version: Mapped[Optional[str]] = mapped_column(VARCHAR(20))
-    r_multiple: Mapped[float] = mapped_column(SA_DECIMAL(8, 4), default=0.0)
 
     __table_args__ = (
         Index("idx_positions_status", "status", "open_time"),
@@ -88,6 +94,16 @@ class PaperTrade(UUIDPkMixin, TimestampMixin, Base):
 
     status: Mapped[str] = mapped_column(
         String(20), default=PaperTradeStatus.OPEN.value, nullable=False
+    )
+
+    __table_args__ = (
+        Index(
+            "uq_paper_trades_open_pair",
+            "pair_id",
+            unique=True,
+            sqlite_where=text("status = 'OPEN'"),
+            postgresql_where=text("status = 'OPEN'"),
+        ),
     )
 
 

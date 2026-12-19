@@ -17,6 +17,7 @@ nothing outside the research path is reachable from here.
 
 from __future__ import annotations
 
+import logging
 import uuid
 from dataclasses import dataclass, field
 from datetime import datetime
@@ -32,6 +33,8 @@ from forex_ai_agent.data.models.base import (
     TimestampMixin,
     UUIDPkMixin,
 )
+
+logger = logging.getLogger(__name__)
 
 DIRECTOR_SCHEMA_VERSION = 1
 

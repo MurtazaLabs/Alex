@@ -41,6 +41,8 @@ from forex_ai_agent.strategy.versioning import (
 )
 
 MONDAY_10 = datetime(2026, 10, 19, 10, 0)
+MONDAY_22 = datetime(2026, 10, 19, 22, 0)
+FRIDAY_2045 = datetime(2026, 10, 23, 20, 45)
 VERSION_ID = "3f425957"
 PAIR = "EUR/USD"
 
@@ -107,12 +109,13 @@ def _write_drill(drill_dir: Path, *, phase: str = "executed", result: str = "PAS
     )
 
 
-def _write_signoff(signoff_path: Path, *, now: datetime, strategy_id=VERSION_ID):
+def _write_signoff(signoff_path: Path, *, now: datetime, strategy_id=VERSION_ID,
+                   pair: str = PAIR):
     signoff_path.parent.mkdir(parents=True, exist_ok=True)
     SignoffStore(signoff_path).record(LiveSignoff(
         approver="murtaza",
         scope=SCOPE_WINDOW,
-        pair=PAIR,
+        pair=pair,
         strategy_id=strategy_id,
         declaration="test declaration",
         granted_at=now - timedelta(hours=1),
@@ -375,6 +378,11 @@ class _StubAdapter:
     def positions(self):
         return []
 
+    def symbol_spec(self, symbol):
+        # EUR/USD: 10 points * 0.00001 = 0.0001 price, inside the 1.5-pip
+        # ceiling.  Without a verified spread the live guard fails closed.
+        return SimpleNamespace(symbol=symbol, spread=10.0, point=0.00001)
+
     def submit_order(self, request):
         self.requests.append(request)
         return OrderAck(sent=True, status="FILLED", retcode=10009, ticket=777)
@@ -386,6 +394,48 @@ class _StubFeed:
 
     async def fetch_candles(self, pair, timeframe, start, end=None, limit=0):
         return self.bars
+
+
+class _SpreadAdapter(_StubAdapter):
+    """Broker stub with a controllable live spread (MT5 points + point)."""
+
+    def __init__(self, *, spread_points: float = 10.0, point: float = 0.00001):
+        super().__init__()
+        self.spread_points = float(spread_points)
+        self.point = float(point)
+
+    def symbol_spec(self, symbol):
+        return SimpleNamespace(
+            symbol=symbol, spread=self.spread_points, point=self.point,
+        )
+
+
+class _PositionAdapter(_StubAdapter):
+    """Broker stub whose book actually changes when a close succeeds."""
+
+    def __init__(self, positions):
+        super().__init__()
+        self._positions = list(positions)
+        self.closed = []
+
+    def positions(self):
+        return list(self._positions)
+
+    def close_position(self, ticket, volume=None):
+        self.closed.append(int(ticket))
+        self._positions = [
+            row for row in self._positions if int(row.ticket) != int(ticket)
+        ]
+        return OrderAck(
+            sent=True, status="CLOSED", retcode=10009, ticket=int(ticket),
+        )
+
+
+def _xau_position():
+    return SimpleNamespace(
+        ticket=9001, symbol="XAU/USD", side="BUY", volume=0.01,
+        price_open=4000.0, sl=3990.0, tp=4020.0, profit=0.0, swap=0.0,
+    )
 
 
 def _runner(tmp_path, *, now=MONDAY_10, start=True):
@@ -425,6 +475,40 @@ async def _running_runner(tmp_path, adapter, prestate=None):
         version_id=VERSION_ID, pair=PAIR, state_dir=state,
         versions_dir=versions, signoff_path=signoff, drill_dir=drill,
         probation_store=_ProbationStub(), now=MONDAY_10,
+    )
+    assert ok, window
+    return runner, state
+
+
+async def _xau_runner(tmp_path: Path, adapter, *, now: datetime = MONDAY_10):
+    """Eligible XAU/USD window: gold carries the weekend-flatten rule."""
+    from forex_ai_agent.execution.live.caps import LiveCaps
+    from forex_ai_agent.execution.live.tracker import PositionTracker
+
+    versions, drill, signoff, state = _env(tmp_path, now=now)
+    _write_version(versions)
+    _write_drill(drill)
+    _write_signoff(signoff, now=now, pair="XAU/USD")
+    governor = ExecutionGovernor(GovernorLimits(
+        daily_loss_limit=100.0, max_positions=3,
+    ))
+    governor.arm()
+    runner = LiveWindowRunner(
+        adapter=adapter, feed=_StubFeed(_trend_bars()),
+        tracker=PositionTracker(symbol="XAU/USD"),
+        policy=ExecutionPolicy(PolicyCaps(
+            min_lot_size=0.01, max_lot_size=0.01,
+        )),
+        governor=governor,
+        tokens=ApprovalTokenStore(), version_id=VERSION_ID,
+        caps=LiveCaps(pair="XAU/USD"),
+        state_dir=state, versions_dir=versions,
+        signoff_path=signoff, drill_dir=drill,
+    )
+    ok, window = await start_window(
+        version_id=VERSION_ID, pair="XAU/USD", state_dir=state,
+        versions_dir=versions, signoff_path=signoff, drill_dir=drill,
+        probation_store=_ProbationStub(), now=now,
     )
     assert ok, window
     return runner, state
@@ -659,6 +743,102 @@ class TestRunner:
             summary = await runner.run_once(now=MONDAY_10)
             assert summary["status"] == "blocked"
             assert "pin" in summary["reason"]
+
+        asyncio.run(scenario())
+
+
+class TestInstrumentGuard:
+    def test_spread_above_ceiling_blocks_before_intents(self, tmp_path):
+        async def scenario():
+            adapter = _SpreadAdapter(spread_points=20.0)  # 2.0 pips > 1.5
+            runner, state = await _running_runner(tmp_path, adapter)
+            summary = await runner.run_once(now=MONDAY_10)
+            assert summary["status"] == "blocked", summary
+            assert summary["reason"] == "spread_above_ceiling"
+            assert adapter.requests == []
+            assert not (state / "intents.jsonl").exists()
+            events = WindowStore(state).events()
+            assert events[-1]["event"] == "instrument_guard_blocked"
+
+        asyncio.run(scenario())
+
+    def test_unverified_spread_fails_closed(self, tmp_path):
+        async def scenario():
+            adapter = _SpreadAdapter(spread_points=10.0, point=0.0)
+            runner, state = await _running_runner(tmp_path, adapter)
+            summary = await runner.run_once(now=MONDAY_10)
+            assert summary["status"] == "blocked", summary
+            assert summary["reason"] == "spread_unavailable"
+            assert adapter.requests == []
+            assert not (state / "intents.jsonl").exists()
+
+        asyncio.run(scenario())
+
+    def test_outside_session_blocks_entries(self, tmp_path):
+        async def scenario():
+            adapter = _StubAdapter()
+            runner, state = await _running_runner(tmp_path, adapter)
+            summary = await runner.run_once(now=MONDAY_22)
+            assert summary["status"] == "blocked", summary
+            assert "outside_session_hours" in summary["reason"]
+            assert adapter.requests == []
+            assert not (state / "intents.jsonl").exists()
+
+        asyncio.run(scenario())
+
+    def test_high_impact_news_blackout_blocks_entries(self, tmp_path):
+        async def scenario():
+            from forex_ai_agent.news.providers import (
+                EconomicEvent,
+                NewsImpact,
+                get_news_provider,
+                set_news_provider,
+            )
+
+            class _FixedProvider:
+                def __init__(self, events):
+                    self.events = list(events)
+
+                async def fetch_events(self, start, end, currencies=None,
+                                       impact_filter=None):
+                    return list(self.events)
+
+            previous = get_news_provider()
+            set_news_provider(_FixedProvider([
+                EconomicEvent(
+                    title="FOMC Rate Decision",
+                    currency="USD",
+                    impact=NewsImpact.HIGH,
+                    scheduled_time=MONDAY_10,
+                )
+            ]))
+            try:
+                adapter = _StubAdapter()
+                runner, state = await _running_runner(tmp_path, adapter)
+                summary = await runner.run_once(now=MONDAY_10)
+            finally:
+                set_news_provider(previous)
+            assert summary["status"] == "blocked", summary
+            assert summary["reason"] == "news_blackout"
+            assert adapter.requests == []
+            assert not (state / "intents.jsonl").exists()
+
+        asyncio.run(scenario())
+
+    def test_weekend_flatten_closes_gold_and_blocks_the_cycle(self, tmp_path):
+        async def scenario():
+            adapter = _PositionAdapter([_xau_position()])
+            runner, state = await _xau_runner(tmp_path, adapter)
+            summary = await runner.run_once(now=FRIDAY_2045)
+            assert summary["status"] == "flattened", summary
+            assert adapter.closed == [9001]
+            assert adapter.positions() == []
+            assert adapter.requests == []
+            assert "weekend flatten complete" in summary["reason"]
+            events = WindowStore(state).events()
+            assert events[-1]["event"] == "instrument_guard_blocked"
+            assert events[-1]["flattened"] is True
+            assert events[-1]["detail"]["remaining"] == []
 
         asyncio.run(scenario())
 

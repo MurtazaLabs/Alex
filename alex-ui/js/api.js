@@ -52,6 +52,34 @@
     return refreshInFlight;
   }
 
+  async function requestForm(path, form, retry = true) {
+    const headers = {};
+    if (tokens.access) headers['Authorization'] = `Bearer ${tokens.access}`;
+    let res;
+    try {
+      res = await fetch(BASE + path, { method: 'POST', headers, body: form });
+    } catch {
+      throw new ApiError(0, 'Cannot reach the server — is run_api.bat running?');
+    }
+    if (res.status === 401 && retry && tokens.refresh) {
+      if (await refreshAccessToken()) return requestForm(path, form, false);
+      tokens.clear();
+      window.dispatchEvent(new CustomEvent('alex:logout'));
+      throw new ApiError(401, 'Session expired');
+    }
+    if (!res.ok) {
+      let msg = `Request failed (${res.status})`;
+      try {
+        const err = await res.json();
+        if (err && err.detail) {
+          msg = typeof err.detail === 'string' ? err.detail : JSON.stringify(err.detail);
+        }
+      } catch { /* keep default */ }
+      throw new ApiError(res.status, msg);
+    }
+    return res.json();
+  }
+
   async function request(method, path, body, retry = true) {
     const headers = { 'Content-Type': 'application/json' };
     if (tokens.access) headers['Authorization'] = `Bearer ${tokens.access}`;
@@ -89,7 +117,16 @@
     ApiError,
     get: (p) => request('GET', p),
     post: (p, b) => request('POST', p, b === undefined ? {} : b),
+    patch: (p, b) => request('PATCH', p, b === undefined ? {} : b),
     delete: (p) => request('DELETE', p),
+    upload: (p, file, fields = {}) => {
+      const form = new FormData();
+      form.append('file', file, file.name);
+      Object.entries(fields).forEach(([key, value]) => {
+        form.append(key, value == null ? '' : String(value));
+      });
+      return requestForm(p, form);
+    },
 
     async login(username, password) {
       const data = await request('POST', '/auth/login', { username, password });

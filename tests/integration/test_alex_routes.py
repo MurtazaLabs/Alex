@@ -80,9 +80,59 @@ def _register_and_login(client) -> dict:
 
 
 def test_alex_routes_require_auth(client):
-    for path in ("/api/alex/overview", "/api/alex/signals", "/api/alex/strategies/probation"):
+    for path in (
+        "/api/alex/overview",
+        "/api/alex/signals",
+        "/api/alex/strategies/probation",
+        "/api/alex/policy",
+        "/api/alex/positions",
+        "/api/alex/risk/equity-curve",
+        "/api/alex/director/schedule",
+    ):
         res = client.get(path)
         assert res.status_code in (401, 403), f"{path} must be authenticated"
+
+
+def test_capital_policy_route_is_read_only_and_versioned(client):
+    headers = _register_and_login(client)
+    res = client.get("/api/alex/policy", headers=headers)
+    assert res.status_code == 200, res.text
+    body = res.json()
+    assert body["policy"]["version"] == "1.0"
+    assert len(body["policy"]["tiers"]) == 5
+    assert body["policy"]["tiers"][-1]["max_equity"] is None
+    assert body["policy"]["drawdown_modifier"]["floor_pct"] == 0.10
+    # In-memory test DB is created without the Alembic seed row.
+    assert body["stored"] is None
+    assert "no seeded capital_policy row" in body["warning"]
+
+
+def test_director_schedule_shape_and_read_only_tick(client):
+    headers = _register_and_login(client)
+    res = client.get("/api/alex/director/schedule", headers=headers)
+    assert res.status_code == 200, res.text
+    body = res.json()
+    assert "triggers" in body and body["triggers"]
+    for trigger in body["triggers"]:
+        assert trigger["key"]
+        assert trigger["reason"].strip()
+        assert trigger["status"] in {
+            "DUE", "DONE", "SKIPPED", "WAITING", "UNAVAILABLE", "ERROR"
+        }
+    assert body["governor"]["state"]
+
+    # A tick without execute is a pure read; default level 0 cannot mutate.
+    read_only = client.post("/api/alex/director/tick", headers=headers)
+    assert read_only.status_code == 200, read_only.text
+    assert read_only.json()["executed"] is False
+
+    refused = client.post(
+        "/api/alex/director/tick",
+        headers=headers,
+        json={"execute": True},
+    )
+    assert refused.status_code == 403
+    assert "ASSIST" in refused.json()["detail"]
 
 
 def test_alex_overview_shape(client, monkeypatch):

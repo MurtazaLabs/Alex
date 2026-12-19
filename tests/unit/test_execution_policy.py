@@ -194,13 +194,13 @@ class TestExecutionPolicy:
         assert intent.status == INTENT_REFUSED_AGGREGATE_RISK
 
     def test_refused_on_risk_budget_below_min_lot(self):
-        # $100 account: 0.25% = $0.25 budget; 20-pip SL needs $2.00 for
-        # one min lot -> raw 0.0125 < 0.01? No: 0.25/(20*10)=0.00125 < 0.01
-        # -> refuse; never clamp the size up.
-        p = self._policy(equity=100.0)
+        # $1,600 tier-1 account: 0.15% = $2.40 budget.  A 30-pip stop risks
+        # $30.00 on one min lot (0.01), so even the minimum lot is above the
+        # budget -> refuse; never clamp the size up.
+        p = self._policy(equity=1_600.0)
         intent = p.create_intent(
             symbol="EUR/USD", side="BUY",
-            entry=1.1000, stop_loss=1.0980, take_profit=1.1040,
+            entry=1.1000, stop_loss=1.0970, take_profit=1.1060,
         )
         assert intent.status == INTENT_REFUSED_RISK_BUDGET
 

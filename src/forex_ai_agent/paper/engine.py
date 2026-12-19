@@ -28,6 +28,8 @@ from forex_ai_agent.backtest.execution import (
     DEFAULT_SPREADS,
     DEFAULT_COMMISSION,
     DEFAULT_SWAP,
+    contract_size_for,
+    quote_to_account_for,
 )
 from forex_ai_agent.backtest.orders import OrderManager as BacktestOrderManager
 from forex_ai_agent.backtest.engine import BacktestEngine  # noqa: F401 — session helper parity
@@ -326,21 +328,32 @@ class PaperTradingEngine:
         correlated_risk = 0.0
         for pos in self.positions.values():
             if pos.symbol.split("/")[0] == base_currency:
-                # Risk = distance to SL * volume * pip_value
+                # Risk in account currency, on the instrument's own contract.
                 if pos.sl:
-                    sl_distance_pips = abs(pos.entry_price - pos.sl) * 10000
-                    pip_value = 10.0 if "JPY" not in pos.symbol else 1000.0
-                    risk_usd = sl_distance_pips * pos.volume * pip_value
-                    correlated_risk += risk_usd
+                    correlated_risk += (
+                        abs(pos.entry_price - pos.sl)
+                        * pos.volume
+                        * contract_size_for(pos.symbol)
+                        * quote_to_account_for(pos.symbol)
+                    )
 
         # Calculate risk for new signal
         if "sl" in signal:
-            sl_distance_pips = abs(signal["entry_price"] - signal["sl"]) * 10000
-            pip_value = 10.0 if "JPY" not in signal["symbol"] else 1000.0
-            new_risk_usd = sl_distance_pips * signal["volume"] * pip_value
+            new_risk_usd = (
+                abs(signal["entry_price"] - signal["sl"])
+                * signal["volume"]
+                * contract_size_for(symbol)
+                * quote_to_account_for(symbol)
+            )
         else:
-            # Conservative estimate if no SL provided
-            new_risk_usd = signal["volume"] * 100000 * 0.01  # 1% of notional
+            # Conservative estimate if no SL provided: 1% of notional.
+            new_risk_usd = (
+                signal["volume"]
+                * contract_size_for(symbol)
+                * signal.get("entry_price", 1.0)
+                * quote_to_account_for(symbol)
+                * 0.01
+            )
 
         total_risk = correlated_risk + new_risk_usd
         total_equity = self.account.equity
@@ -407,7 +420,14 @@ class PaperTradingEngine:
         )
 
         self.positions[position_id] = position
-        self.account.used_margin += position.volume * position.entry_price * 100000 * self.account.margin_rate / self.account.leverage
+        self.account.used_margin += (
+            position.volume
+            * position.entry_price
+            * contract_size_for(symbol)
+            * quote_to_account_for(symbol)
+            * self.account.margin_rate
+            / self.account.leverage
+        )
         self.account.free_margin = self.account.equity - self.account.used_margin
 
         await self._emit_event("position.opened", {
@@ -448,11 +468,14 @@ class PaperTradingEngine:
         position = self.positions.pop(position_id)
         ts = timestamp or self.clock or datetime.utcnow()
 
-        # Profit: raw price move × volume (same as backtest).
+        # Profit: raw price move × volume × the instrument's contract.
+        notional = contract_size_for(position.symbol) * quote_to_account_for(
+            position.symbol
+        )
         if position.side == OrderSide.BUY:
-            profit = (price - position.entry_price) * position.volume * 100000
+            profit = (price - position.entry_price) * position.volume * notional
         else:
-            profit = (position.entry_price - price) * position.volume * 100000
+            profit = (position.entry_price - price) * position.volume * notional
 
         # Parity: the backtest charges commission at FILL TIME only (SL/TP
         # closes pass commission=0), so the paper engine does the same.
@@ -461,7 +484,11 @@ class PaperTradingEngine:
 
         # R-multiple (gross, same as before)
         risk_per_unit = abs(position.entry_price - position.sl) if position.sl else 0
-        r_multiple = profit / (risk_per_unit * position.volume * 100000) if risk_per_unit > 0 else 0
+        r_multiple = (
+            profit / (risk_per_unit * position.volume * notional)
+            if risk_per_unit > 0
+            else 0
+        )
 
         open_time = position.open_time or ts
         trade = PaperTrade(
@@ -492,7 +519,14 @@ class PaperTradingEngine:
         self.account.record_trade(net_profit)
 
         # Release margin
-        self.account.used_margin -= position.volume * position.entry_price * 100000 * self.account.margin_rate / self.account.leverage
+        self.account.used_margin -= (
+            position.volume
+            * position.entry_price
+            * contract_size_for(position.symbol)
+            * quote_to_account_for(position.symbol)
+            * self.account.margin_rate
+            / self.account.leverage
+        )
         self.account.free_margin = self.account.equity - self.account.used_margin
 
         await self._emit_event("position.closed", {
@@ -559,7 +593,6 @@ class PaperTradingEngine:
         # lifecycle fields and swap accrual all use bar time (never wall-clock).
         self.clock = timestamp
         mid = (bid + ask) / 2
-        spread = (ask - bid) * 10000  # pips
 
         # Update positions
         for pos_id in list(self.positions.keys()):
@@ -570,16 +603,19 @@ class PaperTradingEngine:
                 continue
 
             position.current_price = mid
+            notional = contract_size_for(position.symbol) * quote_to_account_for(
+                position.symbol
+            )
 
             # Calculate unrealized P&L
             if position.side == OrderSide.BUY:
-                position.unrealized_pnl = (mid - position.entry_price) * position.volume * 100000
-                adverse = (position.entry_price - mid) * position.volume * 100000
-                favorable = (mid - position.entry_price) * position.volume * 100000
+                position.unrealized_pnl = (mid - position.entry_price) * position.volume * notional
+                adverse = (position.entry_price - mid) * position.volume * notional
+                favorable = (mid - position.entry_price) * position.volume * notional
             else:
-                position.unrealized_pnl = (position.entry_price - mid) * position.volume * 100000
-                adverse = (mid - position.entry_price) * position.volume * 100000
-                favorable = (position.entry_price - mid) * position.volume * 100000
+                position.unrealized_pnl = (position.entry_price - mid) * position.volume * notional
+                adverse = (mid - position.entry_price) * position.volume * notional
+                favorable = (position.entry_price - mid) * position.volume * notional
 
             # Track MAE/MFE
             position.max_adverse = max(position.max_adverse, max(0, adverse))

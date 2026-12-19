@@ -473,12 +473,12 @@ class TestPositionTracker:
         tracker = PositionTracker(symbol="EUR/USD")
 
         feed = sync_account_into(
-            tracker, _Account(equity=1000.0, balance=1000.0),
+            tracker, _Account(equity=2000.0, balance=2000.0),
             policy=policy, governor=governor, daily_loss_pct=15.0, now=MONDAY_10,
         )
-        assert feed.daily_loss_limit_usd == 150.0
-        assert governor.limits.daily_loss_limit == 150.0
-        # Mandate sizing needs equity >= $800 for one min lot at a 20-pip SL
+        assert feed.daily_loss_limit_usd == 300.0
+        assert governor.limits.daily_loss_limit == 300.0
+        # Tier 1 ($1,600+) sizes 0.15% = $3.00; a 20-pip SL needs $2.00.
         intent = policy.create_intent(
             symbol="EUR/USD", side="BUY", entry=1.10,
             stop_loss=1.0980, take_profit=1.1040, now=MONDAY_10,

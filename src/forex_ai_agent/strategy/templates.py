@@ -34,12 +34,20 @@ _ATR_SL_MULT = 1.5
 _ATR_TP_MULT = 2.0
 
 
-def mean_reversion_specs(pair: str) -> List[StrategySpec]:
+def mean_reversion_specs(
+    pair: str,
+    atr_threshold: float = MIN_ATR_THRESHOLD,
+) -> List[StrategySpec]:
     """The confirmed BB+RSI mean-reversion strategy as two pinned specs.
 
     Returns ``[long_spec, short_spec]`` — same family, one per side, so each
     flows through the gate and probation as its own version.
+
+    ``atr_threshold`` is in PRICE units and must be supplied per instrument:
+    the legacy 0.0002 ($2 on EUR/USD) is meaningless for gold, where the
+    dead-market floor is scaled from the instrument's own point size.
     """
+    threshold = float(atr_threshold)
     long_spec = StrategySpec(
         name=f"MeanRevBB Long {pair}",
         description=(
@@ -52,7 +60,7 @@ def mean_reversion_specs(pair: str) -> List[StrategySpec]:
         entry_conditions=[
             SpecCondition(left="price", verb="below", right="bb_lower"),
             SpecCondition(left="rsi", verb="below", right=30),
-            SpecCondition(left="atr", verb="above", right=MIN_ATR_THRESHOLD),
+            SpecCondition(left="atr", verb="above", right=threshold),
         ],
         atr_sl_mult=_ATR_SL_MULT,
         atr_tp_mult=_ATR_TP_MULT,
@@ -69,7 +77,7 @@ def mean_reversion_specs(pair: str) -> List[StrategySpec]:
         entry_conditions=[
             SpecCondition(left="price", verb="above", right="bb_upper"),
             SpecCondition(left="rsi", verb="above", right=70),
-            SpecCondition(left="atr", verb="above", right=MIN_ATR_THRESHOLD),
+            SpecCondition(left="atr", verb="above", right=threshold),
         ],
         atr_sl_mult=_ATR_SL_MULT,
         atr_tp_mult=_ATR_TP_MULT,

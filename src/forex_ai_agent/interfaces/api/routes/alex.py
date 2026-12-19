@@ -26,7 +26,8 @@ from __future__ import annotations
 import asyncio
 import logging
 import re
-from typing import Any, Dict, List, Optional
+from datetime import date, datetime, timedelta
+from typing import Any, Dict, Iterable, List, Optional, Sequence
 
 from fastapi import APIRouter, Depends, HTTPException, Query
 from pydantic import BaseModel, Field
@@ -586,6 +587,76 @@ async def director_run_cycle(
 
 
 # ---------------------------------------------------------------------------
+# S4 director schedule: deterministic triggers, reasons and kill-switch guards
+# ---------------------------------------------------------------------------
+
+
+class DirectorTickRequest(BaseModel):
+    """Manual tick.  ``execute`` defaults to false so a read is never a side effect."""
+
+    execute: bool = Field(False, description="execute due actions (ASSIST+)")
+
+
+@router.get("/director/schedule")
+async def director_schedule(
+    current_user: User = Depends(get_current_user),
+) -> dict:
+    """Read-only S4 schedule picture: every trigger, its reason and next due."""
+    from forex_ai_agent.autonomy.director_schedule import DirectorScheduler
+    from forex_ai_agent.autonomy.paper_bridge import PaperTradingBridge
+    from forex_ai_agent.interfaces.api.routes.execution import governor_snapshot
+
+    effective = min(
+        int(current_user.permission_level),
+        int(get_settings().max_permission_level),
+    )
+    # Wiring the bridge does not touch the feed; snapshot() is still read-only.
+    bridge = PaperTradingBridge()
+    scheduler = DirectorScheduler(
+        permission_level=effective,
+        governor=governor_snapshot(),
+        signal_provider=bridge,
+        paper_executor=bridge.execute,
+    )
+    return await scheduler.snapshot()
+
+
+@router.post("/director/tick")
+async def director_tick(
+    body: Optional[DirectorTickRequest] = None,
+    current_user: User = Depends(get_current_user),
+) -> dict:
+    """Evaluate the schedule; optionally execute due actions (ASSIST+).
+
+    The policy itself is always evaluated read-only.  Mutating actions require
+    ASSIST level; the kill switch, permission floors and action budgets are
+    enforced inside the scheduler, not here or in the UI.
+    """
+    from forex_ai_agent.autonomy.director_schedule import DirectorScheduler
+    from forex_ai_agent.autonomy.paper_bridge import PaperTradingBridge
+    from forex_ai_agent.interfaces.api.routes.execution import governor_snapshot
+
+    payload = body or DirectorTickRequest()
+    effective = min(
+        int(current_user.permission_level),
+        int(get_settings().max_permission_level),
+    )
+    if payload.execute and effective < 1:
+        raise HTTPException(
+            status_code=403,
+            detail="executing director actions requires ASSIST permission (level 1+)",
+        )
+    bridge = PaperTradingBridge()
+    scheduler = DirectorScheduler(
+        permission_level=effective,
+        governor=governor_snapshot(),
+        signal_provider=bridge,
+        paper_executor=bridge.execute,
+    )
+    return await scheduler.tick(execute=bool(payload.execute))
+
+
+# ---------------------------------------------------------------------------
 # Research Plans (Stage B5): structured plan cards, persisted
 # ---------------------------------------------------------------------------
 
@@ -964,6 +1035,187 @@ async def research_history(
 # ---------------------------------------------------------------------------
 
 
+def _spec_for_position(symbol: str):
+    """Resolve a broker or canonical symbol to the instrument spec."""
+    from forex_ai_agent.instruments.spec import instrument_spec_for
+
+    return instrument_spec_for(symbol)
+
+
+def serialized_positions(positions: Iterable[Any]) -> Dict[str, Any]:
+    """Serialize broker positions and verify their stop risk.
+
+    Unknown symbols or positions without a stop make the aggregate
+    ``None`` (fail closed): the mandate must not treat unverifiable open
+    exposure as zero.  This is a pure helper so the shape is tested
+    without a terminal.
+    """
+    rows: List[Dict[str, Any]] = []
+    total: Optional[float] = 0.0
+    clusters: Optional[Dict[str, float]] = {} 
+    for position in positions:
+        symbol = str(getattr(position, "symbol", "") or "")
+        spec = _spec_for_position(symbol)
+        volume = float(getattr(position, "volume", 0.0) or 0.0)
+        open_price = getattr(position, "open_price", None)
+        sl = getattr(position, "sl", None)
+        risk: Optional[float] = None
+        canonical = spec.symbol if spec is not None else symbol
+        cluster = spec.cluster if spec is not None else None
+        if spec is not None and sl is not None and open_price is not None:
+            try:
+                if float(sl) > 0 and float(open_price) > 0:
+                    risk = spec.risk_usd(volume, float(open_price), float(sl))
+            except (TypeError, ValueError):
+                risk = None
+        rows.append(
+            {
+                "ticket": str(getattr(position, "id", "") or ""),
+                "symbol": symbol,
+                "canonical_symbol": canonical,
+                "side": str(getattr(position, "side", "") or ""),
+                "volume": volume,
+                "open_price": None if open_price is None else float(open_price),
+                "current_price": (
+                    None
+                    if getattr(position, "current_price", None) is None
+                    else float(getattr(position, "current_price"))
+                ),
+                "sl": None if sl is None else float(sl),
+                "tp": (
+                    None
+                    if getattr(position, "tp", None) is None
+                    else float(getattr(position, "tp"))
+                ),
+                "profit": float(getattr(position, "profit", 0.0) or 0.0),
+                "swap": float(getattr(position, "swap", 0.0) or 0.0),
+                "commission": float(getattr(position, "commission", 0.0) or 0.0),
+                "magic": int(getattr(position, "magic", 0) or 0),
+                "comment": str(getattr(position, "comment", "") or ""),
+                "open_time": (
+                    getattr(position, "open_time", None).isoformat()
+                    if getattr(position, "open_time", None) is not None
+                    else None
+                ),
+                "cluster": cluster,
+                "stop_risk_usd": None if risk is None else round(risk, 2),
+            }
+        )
+        if risk is None:
+            total = None
+            clusters = None
+        else:
+            if total is not None:
+                total += risk
+            if clusters is not None and cluster:
+                clusters[cluster] = clusters.get(cluster, 0.0) + risk
+
+    return {
+        "count": len(rows),
+        "positions": rows,
+        "open_stop_risk_usd": None if total is None else round(total, 2),
+        "clusters": (
+            None
+            if clusters is None
+            else {key: round(value, 2) for key, value in clusters.items()}
+        ),
+        "risk_verified": total is not None,
+    }
+
+
+def equity_curve_points(
+    balance: float,
+    deals: Sequence[Dict[str, Any]],
+    *,
+    days: int = 30,
+    today: Optional[date] = None,
+) -> List[Dict[str, Any]]:
+    """Build a daily equity curve from closed-deal cash flow.
+
+    Closed-deal profit + commission + swap is added to the implied starting
+    balance (``balance - total deal cash flow``).  This intentionally says
+    nothing about open floating P&L; the caller labels the series as closed
+    equity.  No deals yields the current balance as a single honest point.
+    """
+    end = today or datetime.utcnow().date()
+    window_start = end - timedelta(days=max(1, int(days)))
+    by_day: Dict[date, float] = {}
+    for deal in deals:
+        raw_time = deal.get("time") if isinstance(deal, dict) else None
+        if isinstance(raw_time, datetime):
+            deal_day = raw_time.date()
+        elif isinstance(raw_time, str):
+            try:
+                deal_day = datetime.fromisoformat(raw_time).date()
+            except ValueError:
+                continue
+        else:
+            continue
+        if deal_day < window_start or deal_day > end:
+            continue
+        cash = (
+            float(deal.get("profit", 0.0) or 0.0)
+            + float(deal.get("commission", 0.0) or 0.0)
+            + float(deal.get("swap", 0.0) or 0.0)
+        )
+        by_day[deal_day] = by_day.get(deal_day, 0.0) + cash
+
+    if not by_day:
+        return [{"date": end.isoformat(), "equity": round(float(balance), 2)}]
+
+    running = float(balance) - sum(by_day.values())
+    points: List[Dict[str, Any]] = [
+        {"date": window_start.isoformat(), "equity": round(running, 2)}
+    ]
+    for deal_day in sorted(by_day):
+        running += by_day[deal_day]
+        points.append({"date": deal_day.isoformat(), "equity": round(running, 2)})
+    return points
+
+
+async def _positions_snapshot_safe() -> Dict[str, Any]:
+    """Read-only broker positions; never raises — Monitor must render."""
+    try:
+        from forex_ai_agent.data.providers import MT5BrokerProvider
+
+        if MT5BrokerProvider is None:
+            return {
+                "available": False,
+                "note": "MT5 broker module unavailable on this machine",
+                "count": 0,
+                "positions": [],
+                "open_stop_risk_usd": None,
+                "clusters": None,
+                "risk_verified": False,
+            }
+        broker = MT5BrokerProvider()
+        if not await broker.connect():
+            return {
+                "available": False,
+                "note": "MT5 terminal not reachable (is it running?)",
+                "count": 0,
+                "positions": [],
+                "open_stop_risk_usd": None,
+                "clusters": None,
+                "risk_verified": False,
+            }
+        payload = serialized_positions(await broker.get_positions())
+        payload["available"] = True
+        payload["source"] = "mt5"
+        payload["note"] = ""
+        return payload
+    except Exception as exc:  # noqa: BLE001 - the page degrades honestly
+        return {
+            "available": False,
+            "note": f"MT5 positions unavailable: {exc}",
+            "count": 0,
+            "positions": [],
+            "open_stop_risk_usd": None,
+            "clusters": None,
+            "risk_verified": False,
+        }
+
+
 async def _account_snapshot_safe() -> Dict[str, Any]:
     """MT5 account info; never raises — the dashboard must always render."""
     try:
@@ -1002,6 +1254,62 @@ async def account(current_user: User = Depends(get_current_user)) -> dict:
     snap = await _account_snapshot_safe()
     snap.setdefault("note", "")
     return snap
+
+
+@router.get("/positions")
+async def positions_snapshot(
+    current_user: User = Depends(get_current_user),
+) -> dict:
+    """Open broker positions plus verified stop risk (read-only)."""
+    return await _positions_snapshot_safe()
+
+
+@router.get("/risk/equity-curve")
+async def risk_equity_curve(
+    days: int = Query(default=30, ge=1, le=365),
+    current_user: User = Depends(get_current_user),
+) -> dict:
+    """Closed-equity daily curve from broker deal history (read-only)."""
+    try:
+        from forex_ai_agent.data.providers import MT5BrokerProvider
+
+        if MT5BrokerProvider is None:
+            return {
+                "available": False,
+                "note": "MT5 broker module unavailable on this machine",
+                "points": [],
+                "basis": "closed deals incl. commission/swap",
+            }
+        broker = MT5BrokerProvider()
+        if not await broker.connect():
+            return {
+                "available": False,
+                "note": "MT5 terminal not reachable (is it running?)",
+                "points": [],
+                "basis": "closed deals incl. commission/swap",
+            }
+        account = await broker.get_account_info()
+        end = datetime.utcnow()
+        deals = await broker.get_history(
+            end - timedelta(days=days + 1), end + timedelta(days=1)
+        )
+        return {
+            "available": True,
+            "note": "",
+            "points": equity_curve_points(
+                float(getattr(account, "balance", 0.0) or 0.0),
+                deals,
+                days=days,
+            ),
+            "basis": "closed deals incl. commission/swap",
+        }
+    except Exception as exc:  # noqa: BLE001 - page degrades honestly
+        return {
+            "available": False,
+            "note": f"MT5 history unavailable: {exc}",
+            "points": [],
+            "basis": "closed deals incl. commission/swap",
+        }
 
 
 # ---------------------------------------------------------------------------
