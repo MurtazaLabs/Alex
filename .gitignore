@@ -19,6 +19,8 @@ htmlcov/
 .tox/
 .agents/
 .freebuff/
+.cloud-attachments/
+.skills/
 
 # IDE
 .idea/
