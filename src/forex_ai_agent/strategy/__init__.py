@@ -1,70 +1,41 @@
-"""Strategy Package - Versioning, A/B testing, regression detection, marketplace."""
+"""Strategy package: versioning, A/B testing, regression detection, marketplace."""
 
 from __future__ import annotations
 
-from .versioning import (
-    VersionType,
-    StrategyVersion,
-    StrategyDiff,
-    StrategyVersionManager,
-    create_version_manager,
-)
 from .ab_testing import (
-    TrafficSplit,
-    ExperimentStatus,
-    VariantConfig,
     ABTestConfig,
     ABTestExperiment,
     ABTestManager,
+    ExperimentStatus,
+    TrafficSplit,
+    VariantConfig,
     create_ab_test_manager,
 )
+from .marketplace import (
+    ActivationRequest,
+    ActivationStatus,
+    ListingStatus,
+    MarketplaceConfig,
+    StrategyListing,
+    StrategyMarketplace,
+    StrategyReview,
+)
 from .regression import (
-    RegressionType,
     AlertSeverity,
-    RegressionAlert,
     PerformanceSnapshot,
+    RegressionAlert,
     RegressionConfig,
     RegressionDetector,
     RegressionMonitor,
+    RegressionType,
     create_regression_monitor,
 )
-from .marketplace import (
-    StrategyListing,
-    ListingStatus,
-    ActivationStatus,
-    ActivationRequest,
-    StrategyReview,
-    MarketplaceConfig,
-    StrategyMarketplace,
-    create_report_generator,
-)
 from .versioning import (
+    StrategyDiff,
+    StrategyVersion,
     StrategyVersionManager,
+    VersionType,
     create_version_manager,
-)
-from forex_ai_agent.research.multi_agent import (
-    ParallelResearchManager,
-    ResourceAllocator,
-    ResourceType,
-    TaskDependencyManager,
-    HypothesisTournament,
-    TournamentConfig,
-    TournamentMode,
-    TournamentStage,
-    PatternMiner,
-    PatternType,
-    DiscoveredPattern,
-    MarketConditionClusterer,
-    ConceptProposer,
-    ConceptDiscovery,
-    ResearchReportGenerator,
-    ReportConfig,
-    LatexGenerator,
-    ExecutiveSummaryGenerator,
-    create_parallel_manager,
-    create_tournament,
-    create_concept_discovery,
-    create_report_generator,
 )
 
 __all__ = [
@@ -74,7 +45,6 @@ __all__ = [
     "StrategyDiff",
     "StrategyVersionManager",
     "create_version_manager",
-    
     # A/B Testing
     "TrafficSplit",
     "ExperimentStatus",
@@ -83,7 +53,6 @@ __all__ = [
     "ABTestExperiment",
     "ABTestManager",
     "create_ab_test_manager",
-    
     # Regression Detection
     "RegressionType",
     "AlertSeverity",
@@ -93,7 +62,6 @@ __all__ = [
     "RegressionDetector",
     "RegressionMonitor",
     "create_regression_monitor",
-    
     # Marketplace
     "StrategyListing",
     "ListingStatus",
@@ -102,33 +70,4 @@ __all__ = [
     "StrategyReview",
     "MarketplaceConfig",
     "StrategyMarketplace",
-    "create_report_generator",
-    
-    # Versioning
-    "StrategyVersionManager",
-    "create_version_manager",
-    
-    # Multi-Agent Research
-    "ParallelResearchManager",
-    "ResourceAllocator",
-    "ResourceType",
-    "TaskDependencyManager",
-    "HypothesisTournament",
-    "TournamentConfig",
-    "TournamentMode",
-    "TournamentStage",
-    "PatternMiner",
-    "PatternType",
-    "DiscoveredPattern",
-    "MarketConditionClusterer",
-    "ConceptProposer",
-    "ConceptDiscovery",
-    "ResearchReportGenerator",
-    "ReportConfig",
-    "LatexGenerator",
-    "ExecutiveSummaryGenerator",
-    "create_parallel_manager",
-    "create_tournament",
-    "create_concept_discovery",
-    "create_report_generator",
 ]

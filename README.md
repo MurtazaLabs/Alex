@@ -1,121 +1,136 @@
-# Forex AI Agent
+# Alex — Forex AI Agent
 
-**FOREX Research & Intelligence Agent** — a multi-agent, event-driven forex trading and
-research system.
+Alex is a deterministic forex research, paper-trading and execution system.
+The LLM proposes, explains and narrates. Deterministic code owns sizing,
+stops, risk limits, signal validation and every execution gate.
 
-> **Core principle:** The LLM is *never* the primary trading decision-maker. Deterministic
-> code handles all calculations, risk, signals and execution logic. The LLM handles
-> reasoning, research, explanation and orchestration.
+## Architecture
 
-## Permission Levels
+| Layer | Where | Responsibility |
+|---|---|---|
+| Agent core | `src/forex_ai_agent/agent/` | Conversational agent, confirmed tool calls, memory, research director and plans; `alex-ui/` is the browser SPA |
+| Market intelligence | `pipeline.py`, `data/`, `news/`, `analysis/` | Feed chain, market structure, indicators, signal rules and news state |
+| Research engine | `agent/director.py`, `agent/hypothesis_gen.py`, `agent/experiments.py`, `agent/experiment_selector.py`, `agent/research_plan.py`, `agent/research_lessons.py`, `agent/research_graph.py`, `agent/probation_promotion.py`, `agent/robustness.py`, `agent/overfit.py`, `autonomy/`, `research/briefs.py` | Hypotheses, queued experiments, backtest gates, strategy versions, probation, promotion and lessons |
+| Quant engine | `strategy/`, `backtest/`, `analysis/signal_rules/`, `analysis/indicators/`, `strategies/` | Strategy specs, versioning, A/B tests, walk-forward and backtests |
+| Knowledge engine | `knowledge/`, `agent/report_gen.py`, `agent/memory.py` | Document store, extraction, chunking, local embeddings, citations, proposals, Obsidian mirror and backups |
+| Risk and governance | `execution/risk_mandate.py`, `execution/policy.py`, `execution/governor.py`, `execution/live/`, `core/permission_manager.py`, `core/capabilities.py` | Machine-readable mandate, permission floors, policy caps, kill switch, live window and audit |
+| Execution and evaluation | `paper/`, `brokers/`, `execution/`, `instruments/`, `ops/` | Paper ledger, broker adapters, instrument specs, flatten paths, daily reports and reconciliation |
+
+The old multi-agent research package, generic orchestrator and placeholder
+specialist agents are retired. The active research path is the persisted
+queue in `agent/` and `autonomy/`.
+
+## Permission levels
 
 | Level | Capability |
-|-------|------------|
-| 0 | Research only |
-| 1 | Market monitoring |
-| 2 | Signal generation |
+|---|---|
+| 0 | Observe and research |
+| 1 | Market monitoring and research actions |
+| 2 | Signal preparation |
 | 3 | Paper trading |
-| 4 | Live trading (disabled by default, requires explicit approval) |
+| 4 | Live trading — disabled by default and gated by explicit human approval |
 
-## Project Layout
+## Quick start
 
-```
-src/forex_ai_agent/
-├── config/        # Pydantic-settings configuration
-├── core/          # Event bus, permission manager, orchestrator, state manager
-├── data/
-│   ├── models/    # SQLAlchemy 2.0 async models (see docs/DATABASE_SCHEMA.md)
-│   ├── providers/ # Market data providers (Mock, MT5 placeholder)
-│   └── repositories/  # Async data access layer
-├── analysis/
-│   └── indicators/    # SMA, EMA, MACD, RSI, ATR, Bollinger, price action
-├── agents/        # Specialist agents (Phase 1: stubs)
-├── interfaces/
-│   └── api/       # FastAPI routes (watchlist CRUD, pairs, health)
-└── main.py        # FastAPI application factory (in src/forex_ai_agent/)
-docs/                # Full design documentation (Obsidian vault)
-migrations/          # Alembic migrations
-tests/               # Unit + integration tests
+Python 3.11 is required.
+
+```bash
+.venv311\Scripts\python -m pip install -e ".[dev,feeds]"
 ```
 
-## Quick Start (Docker)
+Start the API and the Alex UI together:
+
+```bash
+run_api.bat
+```
+
+Open `http://localhost:8000`. The same server exposes the JSON API under
+`/api`, WebSocket at `/ws`, and the `alex-ui/` single-page app at `/`.
+
+Use the command-line interface with local SQLite:
+
+```bash
+.venv311\Scripts\python -m forex_ai_agent.cli
+```
+
+The feed chain is `mt5 -> yahoo -> twelvedata -> mock`. Configure `MT5_*` in
+`.env` for the broker feed. See
+`docs/Forex docmentation/MT5_CONNECTION_GUIDE.md` for the setup guide.
+
+Docker Compose can start PostgreSQL, Redis and the API:
 
 ```bash
 docker compose up --build
 ```
 
-This starts PostgreSQL 15, Redis 7 and the API on port 8000. Migrations run automatically
-on container start.
+## Autonomy and knowledge
 
-## Quick Start — Alex CLI (no infra needed)
+**S4 autonomy director.** `agent/director.py` owns the research queue and
+cycles. `autonomy/director_schedule.py` evaluates named triggers with a
+reason on every decision. `autonomy/paper_bridge.py` turns real closed H1
+bars into instrument-sized paper trades in `paper_trades`, with SL/TP,
+weekend flatten, duplicate refusal and risk caps. Paper autonomy is opt-in:
+set `DIRECTOR_ENABLED=true` in `.env`; the loop is capped at permission level
+3, and the kill switch and permission floors still apply. No live order path
+exists in the bridge. See
+`docs/Forex docmentation/ALEX_NEXT_PHASE_PLAN.md`.
 
-With no `.env` and no `DATABASE_URL`, Alex auto-falls back to local SQLite and
-runs the whole pipeline — no Postgres or Redis required:
+**S5 knowledge engine.** `knowledge/` stores uploaded files by content hash,
+extracts text, chunks by heading, embeds locally with an honest lexical
+fallback, and answers searches with citations. Ingestion writes proposals
+only. Retrieved text is wrapped as untrusted data and cannot grant
+permissions or place orders. The Obsidian mirror is one-way, and backups
+include checksummed restore with traversal and size checks. See the S5 record
+in `docs/Forex docmentation/ALEX_NEXT_PHASE_PLAN.md`.
+
+**S6 two chats.** Alex has two separate chat modes with separate persisted
+threads. Operator (`POST /api/alex/agent/chat`) keeps the tool loop and
+confirmations. Advisor (`POST /api/advisor/chat`) is read-only: it retrieves
+indexed documents first, wraps the text as untrusted data, cites the source,
+and has no tool, broker or state-changing path. The request cannot choose a
+mode; each endpoint fixes its own mode. The Chat page has an Operator/Advisor
+toggle and renders citations. See the S6 record in
+`docs/Forex docmentation/ALEX_NEXT_PHASE_PLAN.md`.
+
+**S7 subagents.** `agent/subagents.py` runs a persisted `agent_tasks` queue
+with at most three workers, five least-privilege roles (`ingestor`,
+`researcher`, `backtester`, `analyst`, `ops`), explicit action allowlists and
+global forbidden actions (no live orders, permission changes, mandate edits or
+audit writes). Each task inherits only a subset of the caller's permission
+level and has token, step and time budgets. The Operator chat has a
+`delegate_subagent_task` tool to queue work for an allowed role and a
+`get_subagent_task` tool to check status and summarize a completed result;
+other orchestrators call `delegate_task`. Built-in role handlers dispatch safe
+backtests, research tools, read-only analyst queries, ops health/reconcile/
+drill/backup/vault actions, and document ingestion. Operators can inspect tasks
+(`GET /api/alex/tasks`), cancel one or all, and resume tasks interrupted by a
+restart (`running` becomes `interrupted` at startup). Delegations and outcomes
+write to the activity feed. See the S7 record in
+`docs/Forex docmentation/ALEX_NEXT_PHASE_PLAN.md`.
+
+## Safety
+
+- The LLM never controls order size, stops, limits or execution.
+- `ALEX_TRADING_MANDATE.md` is the human mandate. Its machine-readable form is
+  `execution/risk_mandate.py`; `PolicyCaps`, `LiveCaps`, the execution policy
+  and the governor reference it.
+- Default operation is paper or observe. Live trading needs permission level
+  4, explicit human sign-off and the live window checks.
+- Every autonomous action or skip writes a readable reason to the activity
+  feed. The kill switch and risk trips fail closed.
+
+## Tests and development
 
 ```bash
-pip install -e ".[dev,feeds]"      # Python 3.11
-python -m forex_ai_agent.cli
-
-alex> watch EUR/USD GBP/JPY        # feed-verified, persisted watchlist
-alex> signals                      # full pipeline per pair × LONG/SHORT
-alex> explain EUR/USD              # 7-section explanation + LLM narrative
-alex> status                       # feed health, LLM budget, settings
-alex> research EUR/USD             # autonomy loop: brief → LLM spec → backtest gate
-alex> strategies                   # probation queue (✅ = awaiting YOUR approval)
-alex> approve <id>                 # human-only activation decision
+.venv311\Scripts\python -m pytest
+.venv311\Scripts\python -m ruff check src tests
+.venv311\Scripts\python -m black --check src tests
 ```
 
-Data flows through the resilient feed chain `mt5 → yahoo → twelvedata → mock`
-(configure `MT5_*` in `.env` for real broker data; without keys it lands on
-Yahoo/mock with a loud status warning). Full MT5 account setup:
-**docs/Forex docmentation/MT5_CONNECTION_GUIDE.md**. Narration uses OpenRouter when
-`OPENROUTER_API_KEY` is set; otherwise a deterministic template narrates from
-the same evidence.
+## Documentation
 
-## Dashboard
-
-```bash
-run_dashboard.bat                  # or: .venv311\Scripts\python -m streamlit run dashboard\app.py
-```
-
-## Local Development
-
-```bash
-py -3.11 -m venv .venv311
-# Windows: .venv311\Scripts\activate
-.venv311\Scripts\python -m pip install -e ".[dev,feeds,dashboard]"
-cp .env.example .env
-
-# Run tests
-pytest
-
-# Lint
-ruff check src tests
-black --check src tests
-
-# Run the API without Docker (requires PostgreSQL + Redis locally,
-# or set DATABASE_URL to sqlite+aiosqlite:///./forex_ai.db for a quick smoke test)
-uvicorn forex_ai_agent.main:app --reload
-```
-
-## Phase 1 Scope (implemented)
-
-- [x] Project scaffolding, configuration, logging
-- [x] SQLAlchemy 2.0 async models + Alembic migrations
-- [x] Redis event bus (pub/sub) with in-memory fallback
-- [x] Permission manager (levels 0–4) + completed orchestrator pipeline
-- [x] Resilient data feed chain (MT5 / Yahoo / Twelve Data / Mock, health + failback)
-- [x] Basic indicators: SMA, EMA, MACD, RSI, ATR, Bollinger, price action
-- [x] Signal pipeline on real data (rules → risk → explanation → LLM narration)
-- [x] LLM client (OpenRouter + Ollama, two tiers, budget + privacy guard)
-- [x] Watchlist management API + pair registry
-- [x] Repository pattern + unit/integration tests (suite fully green)
-
-See `docs/Forex docmentation/DEVELOPMENT_PHASES.md` for the full roadmap,
-`docs/Forex docmentation/ALEX_REASONING_PLAN.md` for the reasoning architecture
-and the Phase-2 autonomy loop (LLM-proposed strategies → backtest gate → paper
-probation → human approval), and `docs/Forex docmentation/ALEX_AGENT_LAYER_PLAN.md`
-for the approved conversational agent layer (Alex Chat, tool registry, permission
-+ confirmation policy, experiments, memory, bounded autonomy). The **next build
-order** (reliability → research intelligence → autonomy → paper → execution) is
-in `docs/Forex docmentation/ALEX_RESEARCH_ROADMAP.md`.
+- `ALEX_TRADING_MANDATE.md` — approved risk and autonomy mandate
+- `docs/Forex docmentation/ALEX_NEXT_PHASE_PLAN.md` — S0–S7 delivery record and next stages
+- `docs/Forex docmentation/ALEX_FULL_AUTONOMY_PLAN.md` — full autonomy design
+- `docs/Forex docmentation/ALEX_RESEARCH_ROADMAP.md` — research roadmap
+- `docs/Forex docmentation/ALEX_STAGE_E_PLAN.md` — staged live execution plan

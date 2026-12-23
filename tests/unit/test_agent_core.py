@@ -154,6 +154,15 @@ async def test_permission_denied_is_recorded_and_counts_as_step():
 
 
 @pytest.mark.asyncio
+async def test_non_data_final_answer_is_used_without_tools():
+    core = make_core([{"final": "Hello. I am Alex."}])
+    result = await core.run_turn("Say hello to me")
+    assert result.success is True
+    assert result.answer == "Hello. I am Alex."
+    assert result.tools_used == []
+
+
+@pytest.mark.asyncio
 async def test_memory_records_both_sides():
     core = make_core([
         {"final": "short answer"},

@@ -72,6 +72,10 @@ class Settings(BaseSettings):
     director_enabled: bool = Field(default=False)
     director_tick_seconds: int = Field(default=900, ge=60)
 
+    # S7 subagent task queue workers (max 3 concurrent workers by design).
+    subagent_workers: int = Field(default=3, ge=1, le=3)
+    subagent_poll_seconds: float = Field(default=1.0, ge=0.1)
+
     # Paper lifecycle/account-sync cadence.  Runs regardless of session
     # hours so open paper trades still hit SL/TP and flatten before the
     # weekend; also refreshes the process-wide governor from the terminal.

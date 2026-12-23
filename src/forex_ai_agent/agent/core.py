@@ -79,12 +79,16 @@ class AgentCore:
         memory: Optional[ConversationMemory] = None,
         max_steps: int = _MAX_STEPS_DEFAULT,
         user_permission_level: int = 0,
+        parent_thread: Optional[str] = None,
     ):
         self.pipeline = pipeline
         self.llm = llm or LLMClient()
         self.memory = memory or ConversationMemory()
         self.max_steps = max_steps
-        self.tools = get_tool_registry(user_permission_level)
+        self.parent_thread = parent_thread
+        self.tools = get_tool_registry(
+            user_permission_level, parent_thread=parent_thread
+        )
         self._audit_log: List[Dict[str, Any]] = []
 
     async def _capability_context(self) -> str:
@@ -209,10 +213,19 @@ class AgentCore:
                         })
                         continue
 
-                    final_answer = await self._compose_final_answer(
-                        user_message, observations,
-                        response["final"] if isinstance(response["final"], str) else "",
+                    draft = (
+                        response["final"]
+                        if isinstance(response["final"], str)
+                        else ""
                     )
+                    if not observations and draft.strip():
+                        # Non-data questions may be answered directly; the
+                        # zero-observation guard applies only to data questions.
+                        final_answer = draft.strip()
+                    else:
+                        final_answer = await self._compose_final_answer(
+                            user_message, observations, draft
+                        )
                     self.memory.add_assistant(final_answer, tools_used)
                     return AgentTurnResult(
                         answer=final_answer,

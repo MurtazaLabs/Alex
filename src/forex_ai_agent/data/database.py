@@ -3,6 +3,7 @@ from __future__ import annotations
 
 from typing import AsyncGenerator, Optional
 
+from sqlalchemy import event
 from sqlalchemy.ext.asyncio import (
     AsyncSession,
     async_sessionmaker,
@@ -36,6 +37,17 @@ def create_engine_and_factory(database_url: Optional[str] = None):
     global _engine, _session_factory
     url = database_url or settings.database_url
     _engine = create_async_engine(url, **_build_engine_kwargs(url))
+    if is_sqlite(url):
+        @event.listens_for(_engine.sync_engine, "connect")
+        def _sqlite_pragmas(dbapi_connection, _connection_record) -> None:
+            """Use WAL for concurrent readers and a short busy timeout."""
+            cursor = dbapi_connection.cursor()
+            try:
+                cursor.execute("PRAGMA journal_mode=WAL")
+                cursor.execute("PRAGMA busy_timeout=5000")
+            finally:
+                cursor.close()
+
     _session_factory = async_sessionmaker(
         _engine, class_=AsyncSession, expire_on_commit=False
     )

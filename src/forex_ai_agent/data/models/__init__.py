@@ -44,6 +44,7 @@ from .research import (
     Source,
 )
 from .signals import Signal, Strategy
+from .subagent import AgentTask, TASK_STATUSES
 from .system import AgentMemory, EventRecord
 from .trading import UUID4, PaperTrade, Position, Trade
 from .user import User, UserPreferences, Watchlist
@@ -86,6 +87,8 @@ __all__ = [
     "Document",
     "DocumentChunk",
     "DocumentAction",
+    "AgentTask",
+    "TASK_STATUSES",
     "DOCUMENT_STATUSES",
     "DOCUMENT_SOURCES",
     "ACTION_TYPES",

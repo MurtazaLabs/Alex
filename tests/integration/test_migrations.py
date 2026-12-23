@@ -164,6 +164,129 @@ def test_knowledge_tables_are_created_and_dropped(alembic_env):
     assert "capital_policy" in tables
 
 
+def test_chat_thread_modes_backfill_and_drop(alembic_env):
+    """0006 adds mode, backfills legacy rows, and downgrade keeps rows."""
+    import sqlite3
+
+    cfg = alembic_env
+    command.upgrade(cfg, "head")
+    db_path = cfg.get_main_option("sqlalchemy.url").replace(
+        "sqlite+aiosqlite:///", ""
+    )
+
+    # Fresh metadata already has the S6 column; downgrade removes it so we
+    # can simulate a pre-S6 database with an existing legacy thread.
+    command.downgrade(cfg, "0005")
+    conn = sqlite3.connect(db_path)
+    columns = {
+        row[1]
+        for row in conn.execute("PRAGMA table_info(conversation_threads)")
+    }
+    assert "mode" not in columns
+    conn.execute(
+        "INSERT INTO conversation_threads "
+        "(id, user_id, title, is_active, created_at, updated_at) "
+        "VALUES (?, ?, ?, ?, ?, ?)",
+        (
+            "a" * 32,
+            "b" * 32,
+            "legacy thread",
+            1,
+            "2026-01-01 00:00:00",
+            "2026-01-01 00:00:00",
+        ),
+    )
+    conn.commit()
+    conn.close()
+
+    command.upgrade(cfg, "head")
+    conn = sqlite3.connect(db_path)
+    columns = {
+        row[1]
+        for row in conn.execute("PRAGMA table_info(conversation_threads)")
+    }
+    assert "mode" in columns
+    row = conn.execute(
+        "SELECT mode, title, is_active FROM conversation_threads WHERE id = ?",
+        ("a" * 32,),
+    ).fetchone()
+    assert row == ("operator", "legacy thread", 1)
+    indexes = {
+        row[1]
+        for row in conn.execute("PRAGMA index_list(conversation_threads)")
+    }
+    assert "ix_conversation_threads_user_mode_active" in indexes
+    conn.close()
+
+    command.downgrade(cfg, "0005")
+    conn = sqlite3.connect(db_path)
+    columns = {
+        row[1]
+        for row in conn.execute("PRAGMA table_info(conversation_threads)")
+    }
+    assert "mode" not in columns
+    indexes = {
+        row[1]
+        for row in conn.execute("PRAGMA index_list(conversation_threads)")
+    }
+    assert "ix_conversation_threads_user_mode_active" not in indexes
+    count = conn.execute(
+        "SELECT COUNT(*) FROM conversation_threads"
+    ).fetchone()[0]
+    conn.close()
+    assert count == 1
+
+
+def test_subagent_tasks_table_is_created_and_dropped(alembic_env):
+    """0007 adds the S7 task queue table without touching earlier schema."""
+    import sqlite3
+
+    cfg = alembic_env
+    command.upgrade(cfg, "head")
+    db_path = cfg.get_main_option("sqlalchemy.url").replace(
+        "sqlite+aiosqlite:///", ""
+    )
+    conn = sqlite3.connect(db_path)
+    tables = {
+        row[0]
+        for row in conn.execute(
+            "SELECT name FROM sqlite_master WHERE type='table'"
+        ).fetchall()
+    }
+    columns = {
+        row[1] for row in conn.execute("PRAGMA table_info(agent_tasks)")
+    }
+    conn.close()
+
+    assert "agent_tasks" in tables
+    assert {
+        "id",
+        "parent_thread",
+        "role",
+        "goal",
+        "inputs_json",
+        "status",
+        "budget_tokens",
+        "steps",
+        "result_json",
+        "error",
+        "created_at",
+        "updated_at",
+    } <= columns
+
+    command.downgrade(cfg, "0006")
+    conn = sqlite3.connect(db_path)
+    tables = {
+        row[0]
+        for row in conn.execute(
+            "SELECT name FROM sqlite_master WHERE type='table'"
+        ).fetchall()
+    }
+    conn.close()
+    assert "agent_tasks" not in tables
+    assert {"documents", "capital_policy", "conversation_threads"} <= tables
+
+
 def test_downgrade_drops_all_tables(alembic_env):
     command.upgrade(alembic_env, "head")
     command.downgrade(alembic_env, "base")
