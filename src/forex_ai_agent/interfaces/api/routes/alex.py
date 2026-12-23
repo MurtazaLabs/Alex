@@ -26,11 +26,13 @@ from __future__ import annotations
 import asyncio
 import logging
 import re
+from dataclasses import asdict
 from datetime import date, datetime, timedelta
 from typing import Any, Dict, Iterable, List, Optional, Sequence
 
 from fastapi import APIRouter, Depends, HTTPException, Query
-from pydantic import BaseModel, Field
+from pydantic import BaseModel, ConfigDict, Field
+from sqlalchemy.ext.asyncio import AsyncSession
 
 from forex_ai_agent.config import get_settings
 from forex_ai_agent.data.database import get_session
@@ -1436,9 +1438,17 @@ async def chat(
 # ---------------------------------------------------------------------------
 
 
+OPERATOR_HISTORY_LIMIT = 12
+
+
 class AgentChatRequest(BaseModel):
+    """Strict operator request; the endpoint owns the ``operator`` mode."""
+
+    model_config = ConfigDict(extra="forbid", str_strip_whitespace=True)
+
     message: str = Field(..., min_length=1, max_length=4000)
     max_steps: int = Field(6, ge=1, le=10)
+    thread_id: Optional[str] = Field(default=None, max_length=64)
 
 
 class AgentChatResponse(BaseModel):
@@ -1448,51 +1458,107 @@ class AgentChatResponse(BaseModel):
     steps: int = 0
     success: bool = True
     error: Optional[str] = None
+    pending_confirmation: Optional[Dict[str, Any]] = None
+    thread_id: Optional[str] = None
+    mode: str = "operator"
 
 
-# Per-user memory store (Phase 4: SQLite persistence)
-_agent_memories: Dict[str, Any] = {}
+def _operator_memory(history: Iterable[Any]):
+    """Seed per-turn memory from the persisted operator thread."""
+    from forex_ai_agent.agent.memory import ConversationMemory
 
-
-def _get_user_memory(user_id: int):
-    """Get or create conversation memory for user."""
-    if user_id not in _agent_memories:
-        from forex_ai_agent.agent.memory import ConversationMemory
-        _agent_memories[user_id] = ConversationMemory()
-    return _agent_memories[user_id]
+    memory = ConversationMemory()
+    for message in history:
+        content = getattr(message, "content", None)
+        if not content:
+            continue
+        if message.role == "user":
+            memory.add_user(content)
+        elif message.role == "assistant":
+            memory.add_assistant(
+                content, list(getattr(message, "tools_used", None) or [])
+            )
+    return memory
 
 
 @router.post("/agent/chat", response_model=AgentChatResponse)
 async def agent_chat(
     payload: AgentChatRequest,
+    session: AsyncSession = Depends(get_session),
     current_user: User = Depends(get_current_user),
 ) -> AgentChatResponse:
     """AgentCore conversational turn: intent → tool loop → final answer from observations."""
-    from forex_ai_agent.agent import AgentCore, get_tool_registry
+    from forex_ai_agent.agent import AgentCore
+    from forex_ai_agent.agent.chat_threads import (
+        MODE_OPERATOR,
+        ChatThreadError,
+        ChatThreadNotFound,
+        append_message,
+        get_or_create_thread,
+        recent_messages,
+    )
     from forex_ai_agent.llm.client import LLMClient
 
-    # Get user's permission level (from settings or user record)
-    user_permission_level = getattr(current_user, 'permission_level', 0)
+    try:
+        thread = await get_or_create_thread(
+            session, current_user.id, MODE_OPERATOR, payload.thread_id
+        )
+    except ChatThreadNotFound:
+        raise HTTPException(status_code=404, detail="Chat thread not found")
+    except ChatThreadError as exc:
+        raise HTTPException(status_code=400, detail=str(exc)) from exc
 
-    # Build AgentCore with user's memory
-    memory = _get_user_memory(current_user.id)
+    history = await recent_messages(
+        session, thread, limit=OPERATOR_HISTORY_LIMIT
+    )
+    try:
+        await append_message(session, thread, "user", payload.message)
+    except ChatThreadError as exc:
+        raise HTTPException(status_code=400, detail=str(exc)) from exc
+
+    # Get user's permission level (from settings or user record)
+    user_permission_level = getattr(current_user, "permission_level", 0)
+
+    # Build AgentCore with memory from the persisted operator thread
+    memory = _operator_memory(history)
     core = AgentCore(
         llm=LLMClient(),
         memory=memory,
         max_steps=payload.max_steps,
         user_permission_level=user_permission_level,
+        parent_thread=str(thread.id),
     )
 
     # Run the turn
     result = await core.run_turn(payload.message)
+    answer = result.answer or "(empty reply)"
+    pending = result.pending_confirmation
+    pending_payload = None
+    if pending is not None:
+        pending_payload = pending if isinstance(pending, dict) else asdict(pending)
+
+    try:
+        await append_message(
+            session,
+            thread,
+            "assistant",
+            answer,
+            tools_used=result.tools_used,
+            evidence=result.evidence,
+        )
+    except ChatThreadError as exc:
+        raise HTTPException(status_code=500, detail=str(exc)) from exc
 
     return AgentChatResponse(
-        answer=result.answer,
+        answer=answer,
         tools_used=result.tools_used,
         evidence=result.evidence,
         steps=result.steps,
         success=result.success,
         error=result.error,
+        pending_confirmation=pending_payload,
+        thread_id=str(thread.id),
+        mode=MODE_OPERATOR,
     )
 
 
@@ -1521,30 +1587,17 @@ async def agent_confirm(
 ) -> ConfirmResponse:
     """Consume a confirmation token for a medium-risk tool."""
     from forex_ai_agent.agent import get_tool_registry
-    from forex_ai_agent.core.permission_manager import PermissionLevel
-    from forex_ai_agent.agent.confirmations import get_confirmation_policy
 
-    policy = get_confirmation_policy()
-    token_obj = policy.consume_token(payload.token)
-
-    if not token_obj:
-        return ConfirmResponse(
-            success=False,
-            tool_name=payload.tool_name,
-            error="Invalid or expired confirmation token",
-        )
-
-    if token_obj.tool_name != payload.tool_name:
-        return ConfirmResponse(
-            success=False,
-            tool_name=payload.tool_name,
-            error=f"Token is for tool '{token_obj.tool_name}', not '{payload.tool_name}'",
-        )
-
-    # Dispatch with token - this will execute the action
-    registry = get_tool_registry(user_permission_level=PermissionLevel.ASSIST)
+    level = min(
+        int(getattr(current_user, "permission_level", 0)),
+        int(get_settings().max_permission_level),
+    )
+    registry = get_tool_registry(user_permission_level=level)
     try:
-        result = await registry.dispatch(payload.tool_name, payload.args, confirm_token=payload.token)
+        # The registry consumes the token once and runs the confirmed action.
+        result = await registry.dispatch(
+            payload.tool_name, payload.args, confirm_token=payload.token
+        )
         return ConfirmResponse(
             success=True,
             tool_name=payload.tool_name,

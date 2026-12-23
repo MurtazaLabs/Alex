@@ -6,6 +6,7 @@ seeded for a $100 account and only the daily-loss dollar value was refreshed.
 
 from __future__ import annotations
 
+import logging
 from datetime import datetime
 
 import pytest
@@ -119,3 +120,68 @@ async def test_broker_sync_feeds_equity_positions_and_stop_risk(
     assert result["open_stop_risk_usd"] == pytest.approx(100.0)
     assert governor.limits.daily_loss_limit == pytest.approx(50.0)
     assert governor.limits.max_drawdown == pytest.approx(250.0)
+
+
+@pytest.mark.asyncio
+async def test_broker_sync_info_log_is_stdlib_safe(
+    monkeypatch, tmp_path, caplog
+):
+    _fresh_execution_state(monkeypatch)
+
+    class _Settings:
+        is_test = False
+        mt5_login = None
+        mt5_password = None
+        mt5_server = None
+        mt5_path = None
+
+    monkeypatch.setattr(
+        account_sync,
+        "_read_broker",
+        lambda _settings: {"equity": 5000.0, "balance": 5000.0, "positions": []},
+    )
+    store = RiskBaselineStore(tmp_path / "risk_baselines.json")
+
+    with caplog.at_level(logging.INFO, logger=account_sync.__name__):
+        result = await account_sync.sync_broker_account(
+            _Settings(),
+            risk_store=store,
+            now=datetime(2026, 11, 4, 10, 0),
+        )
+
+    assert result is not None
+    messages = [record.getMessage() for record in caplog.records]
+    assert any("broker_account_synced" in message for message in messages)
+    assert not any("unexpected keyword argument" in message for message in messages)
+
+
+@pytest.mark.asyncio
+async def test_broker_sync_failure_logs_cleanly(monkeypatch, tmp_path, caplog):
+    _fresh_execution_state(monkeypatch)
+
+    class _Settings:
+        is_test = False
+        mt5_login = None
+        mt5_password = None
+        mt5_server = None
+        mt5_path = None
+
+    def broken_read(_settings):
+        raise ConnectionError("terminal down")
+
+    monkeypatch.setattr(account_sync, "_read_broker", broken_read)
+    store = RiskBaselineStore(tmp_path / "risk_baselines.json")
+
+    with caplog.at_level(logging.WARNING, logger=account_sync.__name__):
+        result = await account_sync.sync_broker_account(
+            _Settings(),
+            risk_store=store,
+            now=datetime(2026, 11, 4, 10, 0),
+        )
+
+    assert result is None
+    messages = [record.getMessage() for record in caplog.records]
+    assert any(
+        "broker_account_sync_failed" in message and "terminal down" in message
+        for message in messages
+    )

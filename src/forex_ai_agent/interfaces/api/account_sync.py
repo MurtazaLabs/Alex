@@ -149,5 +149,15 @@ async def sync_broker_account(
         "week_start_equity": round(baseline.week_start_equity, 2),
         "equity_hwm": round(baseline.equity_hwm, 2),
     }
-    logger.info("broker_account_synced", **summary)
+    logger.info(
+        "broker_account_synced: equity=%s open_positions=%s "
+        "open_stop_risk_usd=%s day_start_equity=%s week_start_equity=%s "
+        "equity_hwm=%s",
+        summary["equity"],
+        summary["open_positions"],
+        summary["open_stop_risk_usd"],
+        summary["day_start_equity"],
+        summary["week_start_equity"],
+        summary["equity_hwm"],
+    )
     return summary

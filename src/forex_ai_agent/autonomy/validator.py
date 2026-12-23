@@ -13,6 +13,7 @@ proceeds to paper probation without surviving real historical friction
 
 from __future__ import annotations
 
+import copy
 import logging
 from dataclasses import dataclass, field
 from datetime import datetime, timedelta
@@ -21,6 +22,11 @@ from typing import Any, Callable, Dict, List, Optional
 import numpy as np
 import pandas as pd
 
+from ..backtest.bias_checks import (
+    RecordingSignalGenerator,
+    failed_bias_result,
+    run_bias_checks,
+)
 from ..backtest.engine import BacktestConfig, run_backtest
 from ..backtest.walkforward import WalkForwardAnalyzer, WalkForwardConfig
 from ..strategy.spec import StrategySpec, parse_spec
@@ -280,6 +286,29 @@ def _repro_for(
         return {}
 
 
+def _apply_bias_checks(report: "ValidationReport", bias: Dict[str, Any]) -> None:
+    """Persist bias results and append fail-closed rejection reasons."""
+    report.bias_checks = bias
+    if bias.get("passed") is True:
+        return
+    look_bad = (bias.get("lookahead") or {}).get("mismatches") or []
+    rec_bad = (bias.get("recursive_indicators") or {}).get("mismatches") or []
+    if look_bad:
+        report.reasons.append(
+            f"look-ahead bias detected: {len(look_bad)} signal mismatch(es) on truncated history"
+        )
+    if rec_bad:
+        report.reasons.append(
+            f"recursive indicator bias detected: {len(rec_bad)} indicator mismatch(es) on truncated history"
+        )
+    if bias.get("error"):
+        report.reasons.append(
+            f"bias checks could not run (fail-closed): {bias['error']}"
+        )
+    if not (look_bad or rec_bad or bias.get("error")):
+        report.reasons.append("bias checks failed (fail-closed)")
+
+
 # ---------------------------------------------------------------------------
 # Validation report
 # ---------------------------------------------------------------------------
@@ -296,6 +325,7 @@ class ValidationReport:
     walk_forward: Dict[str, Any] = field(default_factory=dict)
     data_range: Dict[str, str] = field(default_factory=dict)
     repro: Dict[str, Any] = field(default_factory=dict)
+    bias_checks: Dict[str, Any] = field(default_factory=dict)
     evaluated_at: str = field(
         default_factory=lambda: datetime.utcnow().isoformat()
     )
@@ -309,6 +339,7 @@ class ValidationReport:
             "walk_forward": self.walk_forward,
             "data_range": self.data_range,
             "repro": self.repro,
+            "bias_checks": self.bias_checks,
             "evaluated_at": self.evaluated_at,
         }
 
@@ -391,7 +422,11 @@ class BacktestValidator:
         }
 
         pip = pip_size_for_symbol(symbol)
-        gen = generator_factory() if generator_factory else SpecSignalGenerator(spec, pip_size=pip)
+        gen_factory = generator_factory or (
+            lambda: SpecSignalGenerator(spec, pip_size=pip)
+        )
+        gen = gen_factory()
+        recorder = RecordingSignalGenerator(gen)
         config = BacktestConfig(
             start_date=candles_df.index.min().to_pydatetime(),
             end_date=candles_df.index.max().to_pydatetime(),
@@ -409,10 +444,13 @@ class BacktestValidator:
             rules=spec.model_dump(),
         )
         try:
-            result = run_backtest({symbol: candles_df}, gen, config)
+            result = run_backtest({symbol: candles_df}, recorder, config)
         except Exception as exc:  # noqa: BLE001 — a crashing strategy is a rejection
             report.reasons.append(f"backtest crashed: {type(exc).__name__}: {exc}")
             return report
+
+        bias = run_bias_checks(candles_df, symbol, config, recorder, gen_factory)
+        _apply_bias_checks(report, bias)
 
         raw_metrics = dict(result.metrics or {})
         # Engine returns nested metric groups; flatten the ones we gate on.
@@ -539,11 +577,31 @@ class BacktestValidator:
             thresholds=self.thresholds,
             backtest_config=config,
         )
+        probe_factory = generator_factory
+        prototype_error: Optional[str] = None
+        if probe_factory is None:
+            try:
+                prototype = copy.deepcopy(generator)
+                probe_factory = lambda: copy.deepcopy(prototype)
+            except Exception as exc:  # noqa: BLE001 — fail closed below
+                prototype_error = (
+                    "cannot snapshot generator for point-in-time replay: "
+                    f"{type(exc).__name__}: {exc}"
+                )
+        recorder = RecordingSignalGenerator(generator)
         try:
-            result = run_backtest({symbol: candles_df}, generator, config)
+            result = run_backtest({symbol: candles_df}, recorder, config)
         except Exception as exc:  # noqa: BLE001 — a crashing strategy is a rejection
             report.reasons.append(f"backtest crashed: {type(exc).__name__}: {exc}")
             return report
+
+        if prototype_error is not None:
+            bias = failed_bias_result(prototype_error)
+        else:
+            bias = run_bias_checks(
+                candles_df, symbol, config, recorder, probe_factory
+            )
+        _apply_bias_checks(report, bias)
 
         raw_metrics = dict(result.metrics or {})
         summary = dict(raw_metrics.get("summary") or {})

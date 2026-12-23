@@ -662,6 +662,44 @@ class GetRejectionReasonsResult(BaseModel):
     rejections: List[Dict[str, Any]]
 
 
+class DelegateSubagentTaskArgs(BaseModel):
+    role: str = Field(description="Subagent role: ingestor, researcher, backtester, analyst or ops")
+    action: str = Field(description="Action allowed for that role")
+    goal: str = Field(min_length=1, max_length=1000, description="Short task goal")
+    params: Dict[str, Any] = Field(
+        default_factory=dict,
+        description="JSON arguments passed to the role's deterministic handler",
+    )
+    budget_tokens: int = Field(default=20_000, ge=1, le=200_000)
+    max_steps: int = Field(default=10, ge=1, le=50)
+    timeout_seconds: int = Field(default=300, ge=1, le=3600)
+
+
+class DelegateSubagentTaskResult(BaseModel):
+    task_id: str
+    status: str
+    role: str
+    action: str
+    permission_level: int
+
+
+class SubagentTaskStatusArgs(BaseModel):
+    task_id: str = Field(min_length=1, max_length=64, description="Task id returned by delegate_subagent_task")
+
+
+class SubagentTaskStatusResult(BaseModel):
+    task_id: str
+    found: bool
+    status: Optional[str] = None
+    role: Optional[str] = None
+    action: Optional[str] = None
+    goal: Optional[str] = None
+    summary: str
+    error: Optional[str] = None
+    tokens_used: int = 0
+    steps: int = 0
+
+
 # ---------- Tool dataclass ----------
 
 @dataclass(frozen=True)
@@ -1277,6 +1315,46 @@ async def _reject_strategy(args: RejectStrategyArgs) -> RejectStrategyResult:
 async def reject_strategy(args: RejectStrategyArgs) -> RejectStrategyResult:
     """Reject strategy - MEDIUM risk, requires confirmation."""
     return await _reject_strategy(args)
+
+
+async def _execute_confirmed_strategy_action(
+    tool_name: str, args: BaseModel
+) -> Optional[BaseModel]:
+    """Execute a confirmed medium-risk strategy action exactly once."""
+    if tool_name not in ("archive_strategy", "remove_strategy", "reject_strategy"):
+        return None
+
+    from forex_ai_agent.strategy import create_version_manager
+
+    vm = await create_version_manager()
+    version = vm.get_version(args.version_id)
+    if version is None:
+        result_cls = {
+            "archive_strategy": ArchiveStrategyResult,
+            "remove_strategy": RemoveStrategyResult,
+            "reject_strategy": RejectStrategyResult,
+        }[tool_name]
+        return result_cls(success=False, version_id=args.version_id)
+
+    if tool_name == "remove_strategy":
+        vm.versions.pop(version.id, None)
+        if vm.active_version_id == version.id:
+            vm.active_version_id = None
+        (vm.storage_path / f"{version.id}.json").unlink(missing_ok=True)
+        return RemoveStrategyResult(success=True, version_id=version.id)
+
+    if tool_name == "archive_strategy":
+        version.status = "archived"
+        result = ArchiveStrategyResult(success=True, version_id=version.id)
+    else:
+        version.status = "rejected"
+        result = RejectStrategyResult(success=True, version_id=version.id)
+
+    version.updated_at = datetime.utcnow()
+    if vm.active_version_id == version.id:
+        vm.active_version_id = None
+    vm.update_version(version)
+    return result
 
 
 async def _create_strategy_draft(args: CreateStrategyDraftArgs) -> CreateStrategyDraftResult:
@@ -2270,9 +2348,15 @@ async def backtest_strategy_spec_tool(
 class ToolRegistry:
     """Registry of all agent tools with dispatch and permission checking."""
 
-    def __init__(self, user_permission_level: int = 0):
+    def __init__(
+        self,
+        user_permission_level: int = 0,
+        *,
+        parent_thread: Optional[str] = None,
+    ):
         self._tools: Dict[str, Tool] = {}
         self.user_permission_level = user_permission_level
+        self.parent_thread = parent_thread
         self._register_default_tools()
 
     def _register_default_tools(self) -> None:
@@ -2784,8 +2868,45 @@ class ToolRegistry:
             ),
         ]
 
+        # S7: safe subagent delegation (enqueue only; workers run later)
+        subagent_tools = [
+            Tool(
+                name="delegate_subagent_task",
+                description=(
+                    "Queue a safe background task for a least-privilege subagent "
+                    "role (ingestor, researcher, backtester, analyst, ops). Use an "
+                    "allowed action for that role; the task inherits at most the "
+                    "caller's permission level. Returns a task id immediately; "
+                    "results appear in GET /api/alex/tasks."
+                ),
+                args_model=DelegateSubagentTaskArgs,
+                result_model=DelegateSubagentTaskResult,
+                min_permission_level=PermissionLevel.OBSERVE,
+                handler=self._delegate_subagent_task,
+            ),
+            Tool(
+                name="get_subagent_task",
+                description=(
+                    "Check a delegated subagent task by id. Returns its status "
+                    "and a bounded deterministic summary of a completed task's "
+                    "result (or its failure/cancel reason)."
+                ),
+                args_model=SubagentTaskStatusArgs,
+                result_model=SubagentTaskStatusResult,
+                min_permission_level=PermissionLevel.OBSERVE,
+                handler=self._get_subagent_task,
+            ),
+        ]
+
         # Register all tools
-        for tool in read_only_tools + action_tools + experiment_tools + phase5_tools + phase6_tools:
+        for tool in (
+            read_only_tools
+            + action_tools
+            + experiment_tools
+            + phase5_tools
+            + phase6_tools
+            + subagent_tools
+        ):
             self._tools[tool.name] = tool
 
         # Register risk classes for action tools
@@ -2834,6 +2955,72 @@ class ToolRegistry:
         register_tool_risk("get_strategy_history", RiskClass.LOW)
         register_tool_risk("get_rejection_reasons", RiskClass.LOW)
 
+        # S7 delegation queue
+        register_tool_risk("delegate_subagent_task", RiskClass.LOW)
+        register_tool_risk("get_subagent_task", RiskClass.LOW)
+
+    async def _delegate_subagent_task(
+        self, args: DelegateSubagentTaskArgs
+    ) -> DelegateSubagentTaskResult:
+        """Queue a role-allowlisted task using this caller's permission level."""
+        from forex_ai_agent.agent.subagents import delegate_task
+
+        task = await delegate_task(
+            role=args.role,
+            action=args.action,
+            goal=args.goal,
+            params=args.params,
+            caller_level=int(self.user_permission_level),
+            parent_thread=self.parent_thread,
+            budget_tokens=args.budget_tokens,
+            max_steps=args.max_steps,
+            timeout_seconds=args.timeout_seconds,
+        )
+        return DelegateSubagentTaskResult(
+            task_id=task["id"],
+            status=task["status"],
+            role=task["role"],
+            action=task["inputs"]["action"],
+            permission_level=task["permission_level"],
+        )
+
+    async def _get_subagent_task(
+        self, args: SubagentTaskStatusArgs
+    ) -> SubagentTaskStatusResult:
+        """Return a task's status plus a bounded summary of its result."""
+        from forex_ai_agent.agent.subagents import (
+            TaskNotFoundError,
+            get_task,
+            summarize_task,
+            task_to_dict,
+        )
+        from forex_ai_agent.data.database import get_session_factory
+
+        try:
+            async with get_session_factory()() as session:
+                task = await get_task(session, args.task_id)
+        except TaskNotFoundError:
+            task = None
+        if task is None:
+            return SubagentTaskStatusResult(
+                task_id=args.task_id,
+                found=False,
+                summary=f"No subagent task found for id {args.task_id!r}.",
+            )
+        payload = task_to_dict(task)
+        return SubagentTaskStatusResult(
+            task_id=payload["id"],
+            found=True,
+            status=payload["status"],
+            role=payload["role"],
+            action=payload["inputs"].get("action"),
+            goal=payload["goal"],
+            summary=summarize_task(payload),
+            error=payload["error"],
+            tokens_used=payload["tokens_used"],
+            steps=payload["steps"],
+        )
+
     def get(self, name: str) -> Optional[Tool]:
         return self._tools.get(name)
 
@@ -2870,6 +3057,9 @@ class ToolRegistry:
                 f"user has {self.user_permission_level}"
             )
 
+        # Validate args before consuming a single-use confirmation token.
+        validated_args = tool.args_model(**args)
+
         # Check if this is a confirmation request
         if confirm_token:
             policy = get_confirmation_policy()
@@ -2878,9 +3068,10 @@ class ToolRegistry:
                 raise PermissionError("Invalid or expired confirmation token")
             if token_obj.tool_name != name:
                 raise PermissionError(f"Token is for tool '{token_obj.tool_name}', not '{name}'")
+            confirmed = await _execute_confirmed_strategy_action(name, validated_args)
+            if confirmed is not None:
+                return confirmed
 
-        # Validate args
-        validated_args = tool.args_model(**args)
         # Call handler
         result = await tool.handler(validated_args)
 
@@ -2894,9 +3085,18 @@ class ToolRegistry:
 _registry: Optional[ToolRegistry] = None
 
 
-def get_tool_registry(user_permission_level: int = 0) -> ToolRegistry:
-    """Get or create the global tool registry."""
+def get_tool_registry(
+    user_permission_level: int = 0, *, parent_thread: Optional[str] = None
+) -> ToolRegistry:
+    """Get or create the global tool registry for this level and chat thread."""
     global _registry
-    if _registry is None or _registry.user_permission_level != user_permission_level:
-        _registry = ToolRegistry(user_permission_level=user_permission_level)
+    if (
+        _registry is None
+        or _registry.user_permission_level != user_permission_level
+        or _registry.parent_thread != parent_thread
+    ):
+        _registry = ToolRegistry(
+            user_permission_level=user_permission_level,
+            parent_thread=parent_thread,
+        )
     return _registry

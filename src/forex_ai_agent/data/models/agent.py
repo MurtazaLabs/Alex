@@ -5,12 +5,15 @@ from __future__ import annotations
 from datetime import datetime
 from typing import Any
 
-from sqlalchemy import DateTime, ForeignKey, Integer, String, Text
+from sqlalchemy import DateTime, ForeignKey, Index, Integer, String, Text
 from sqlalchemy.orm import Mapped, mapped_column, relationship
 
 from .base import Base, JSONType, TimestampMixin, UUIDPkMixin
 
 UUID4 = Any
+
+#: Chat thread modes. The endpoint chooses the mode; clients never set it.
+THREAD_MODES = ("operator", "advisor")
 
 
 class AgentExperiment(UUIDPkMixin, TimestampMixin, Base):
@@ -38,15 +41,27 @@ class AgentExperiment(UUIDPkMixin, TimestampMixin, Base):
 
 
 class ConversationThread(UUIDPkMixin, TimestampMixin, Base):
-    """Persistent chat thread for the agent (Phase 4).
+    """Persistent chat thread for the agent (Phase 4 / S6).
 
     Stores the conversation history so threads are resumable in the dashboard.
+    ``mode`` separates operator (tool loop) and advisor (read-only RAG) history.
     """
 
     __tablename__ = "conversation_threads"
+    __table_args__ = (
+        Index(
+            "ix_conversation_threads_user_mode_active",
+            "user_id",
+            "mode",
+            "is_active",
+        ),
+    )
 
     user_id: Mapped[UUID4] = mapped_column(ForeignKey("users.id"), nullable=False)
     title: Mapped[str] = mapped_column(String(200), nullable=True)
+    mode: Mapped[str] = mapped_column(
+        String(20), nullable=False, default="operator", server_default="operator"
+    )
     is_active: Mapped[bool] = mapped_column(default=True, nullable=False)
 
     messages: Mapped[list["ConversationMessage"]] = relationship(

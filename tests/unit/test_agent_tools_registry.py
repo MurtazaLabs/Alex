@@ -45,6 +45,8 @@ EXPECTED_CORE_TOOLS = {
     "create_strategy_draft",
     # autonomy (Phase 5)
     "check_viability",
+    # S7 subagent delegation
+    "delegate_subagent_task", "get_subagent_task",
 }
 
 
@@ -53,7 +55,7 @@ def test_all_expected_tools_registered():
     assert EXPECTED_CORE_TOOLS <= set(reg._tools.keys()), (
         f"missing: {EXPECTED_CORE_TOOLS - set(reg._tools.keys())}"
     )
-    assert len(reg._tools) == 49  # 40 + 3 B4 + B5 plan + C1 + C2 + C3 report + C4 review + D3 monitor
+    assert len(reg._tools) == 51  # 49 previous tools + S7 delegation and status tools
 
 
 def test_registry_respects_permission_levels():
@@ -89,3 +91,34 @@ async def test_dispatch_validates_args_via_pydantic():
 
 def test_risk_class_registry_defaults_to_low():
     assert get_tool_risk_class("totally_unknown_tool") == RiskClass.LOW
+
+
+@pytest.mark.asyncio
+async def test_confirm_token_executes_archive_once(tmp_path, monkeypatch):
+    import forex_ai_agent.strategy as strategy_pkg
+    from forex_ai_agent.core.permission_manager import PermissionLevel
+    from forex_ai_agent.strategy.versioning import StrategyVersionManager
+
+    manager = StrategyVersionManager(storage_path=str(tmp_path))
+    version = manager.create_version(name="QA Confirm Strategy")
+
+    async def fake_manager(storage_path="strategies/versions", event_bus=None):
+        return manager
+
+    monkeypatch.setattr(strategy_pkg, "create_version_manager", fake_manager)
+    reg = get_tool_registry(PermissionLevel.ASSIST)
+
+    proposal = await reg.dispatch("archive_strategy", {"version_id": version.id})
+    token = proposal.proposal["token"]
+    assert manager.get_version(version.id).status == "draft"
+
+    confirmed = await reg.dispatch(
+        "archive_strategy", {"version_id": version.id}, confirm_token=token
+    )
+    assert confirmed.success is True
+    assert manager.get_version(version.id).status == "archived"
+
+    with pytest.raises(PermissionError):
+        await reg.dispatch(
+            "archive_strategy", {"version_id": version.id}, confirm_token=token
+        )

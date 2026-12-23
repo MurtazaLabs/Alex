@@ -390,7 +390,9 @@ def _stored_version(gate: Dict[str, Any]) -> SimpleNamespace:
 
 @pytest.mark.asyncio
 async def test_get_strategy_health_reads_stored_state_only():
-    gate = _gate(_wf(), robustness=_sweep(), evaluated_at=_FRESH.isoformat())
+    # This path uses the live clock, so build fresh dates relative to now.
+    fresh = (datetime.utcnow() - timedelta(days=3)).isoformat()
+    gate = _gate(_wf(), robustness=_sweep(evaluated_at=fresh), evaluated_at=fresh)
     version = _stored_version(gate)
 
     async def fake_vm(*args, **kwargs):

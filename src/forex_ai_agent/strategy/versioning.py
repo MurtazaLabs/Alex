@@ -15,7 +15,6 @@ from uuid import uuid4
 from pathlib import Path
 
 from forex_ai_agent.core.event_bus import EventBus, InMemoryEventBus, Event
-from forex_ai_agent.research.models import Hypothesis
 
 
 class VersionType(Enum):

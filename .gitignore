@@ -19,6 +19,8 @@ htmlcov/
 .tox/
 .agents/
 .freebuff/
+.cloud-attachments/
+.skills/
 
 # IDE
 .idea/
@@ -50,3 +52,5 @@ docs/Forex docmentation/
 login.json
 *.secret.json
 *.credentials.json
+
+.skills/

@@ -29,6 +29,7 @@ from ...config.logging import get_logger
 from ...core.event_bus import EventBus, create_event_bus
 from ...data.database import dispose_engine, init_db
 from .routes import (
+    advisor_router,
     auth_router,
     execution_router,
     foundations_router,
@@ -40,6 +41,7 @@ from .routes import (
 )
 from .routes.alex import router as alex_router
 from .routes.knowledge import router as knowledge_router
+from .routes.tasks import router as tasks_router
 
 logger = get_logger(__name__)
 
@@ -281,6 +283,28 @@ def create_app(settings=None, event_bus: EventBus = None) -> FastAPI:
                 )
             )
 
+        # S7: persisted subagent queue worker pool (max three concurrent).
+        # Startup recovery marks stale running tasks interrupted before the
+        # loops begin; tasks can then be resumed or cancelled via the API.
+        subagent_pool = None
+        if not app_settings.is_test:
+            try:
+                from ...agent.subagent_handlers import register_role_handlers
+                from ...agent.subagents import SubagentWorkerPool
+                from ...data.database import get_session_factory
+
+                maker = get_session_factory()
+                subagent_pool = SubagentWorkerPool(
+                    maker,
+                    workers=int(app_settings.subagent_workers),
+                    poll_interval=float(app_settings.subagent_poll_seconds),
+                )
+                register_role_handlers(subagent_pool, session_factory=maker)
+                await subagent_pool.start()
+                _app.state.subagent_pool = subagent_pool
+            except Exception as exc:  # noqa: BLE001 — must not block startup
+                logger.warning("subagent_pool_startup_error", error=str(exc))
+
         if not app_settings.is_test:
             _app.state.probation_task = asyncio.create_task(_probation_loop())
             try:
@@ -307,6 +331,12 @@ def create_app(settings=None, event_bus: EventBus = None) -> FastAPI:
 
         logger.info("application_started", env=app_settings.environment)
         yield
+        pool = getattr(_app.state, "subagent_pool", None)
+        if pool is not None:
+            try:
+                await pool.stop()
+            except Exception:  # noqa: BLE001 — shutdown is best effort
+                pass
         task = getattr(_app.state, "probation_task", None)
         if task is not None:
             task.cancel()
@@ -354,11 +384,13 @@ def create_app(settings=None, event_bus: EventBus = None) -> FastAPI:
     app.include_router(users_router, prefix=api_prefix)
     app.include_router(watchlist_router, prefix=api_prefix)
     app.include_router(auth_router, prefix=api_prefix)
+    app.include_router(advisor_router, prefix=api_prefix)
     app.include_router(alex_router, prefix=api_prefix)
     app.include_router(execution_router, prefix=api_prefix)
     app.include_router(instruments_router, prefix=api_prefix)
     app.include_router(foundations_router, prefix=api_prefix)
     app.include_router(knowledge_router, prefix=api_prefix)
+    app.include_router(tasks_router, prefix=api_prefix)
 
     # Service overview (the mount below owns "/" for the SPA).
     @app.get("/api")

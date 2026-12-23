@@ -36,8 +36,8 @@ FEATURE_FLAGS: Dict[str, bool] = {
     "capital_policy": True,
     "gold_validation_ladder": True,
     "knowledge_documents": True,
-    "advisor_chat": False,
-    "subagents": False,
+    "advisor_chat": True,
+    "subagents": True,
     "obsidian_memory": True,
 }
 
